@@ -65,7 +65,7 @@ Look at where the margin comes from:
 1. **Temporal supersession (`event_time` + `contradiction="supersede"`):** Ingesting FY22 → FY23 → FY24 in order lets HydraDB mark older `MATURES_ON` and `HAS_CAPACITY` terms as `SUPERSEDED` while keeping `as_of` point-in-time queries intact (118 superseded edges surfaced during the 60-question run).
 2. **Shortest-path bridging (`graph.find_path`):** 229 connecting paths walked live across HydraDB during the eval — explicitly linking issuers, instruments, risks, and regulations instead of relying on bag-of-chunks cosine overlap.
 3. **2-hop HydraDB Evidence bridges:** Following rare extracted entities (`df <= 18`) from a high-confidence seed excerpt directly to its twin disclosure in another fiscal year, another issuer's filing, or a footnote table in the same 10-K.
-4. **Bonus OSS finding on SelfGraph + HydraDB:** While profiling our 3,685-entity SEC 10-K graph, we found that `SelfGraph._traverse()` fetches all outgoing edges of reached hub entities (`company:amt`, `company:spg` — 2,832 rows across 7 skip-paged queries) before discarding 97.4% of them in `_within()`. Restricting the induced-edge lookup to `from_in=missing, to_in=missing` returned the exact same 49 edges in 1 query and 25 rows (113x fewer rows, 4x faster on HydraDB 0.5.0).
+4. **Bonus OSS finding on SelfGraph + HydraDB ([hydra-db/selfgraph#1407](https://github.com/hydra-db/selfgraph/issues/1407)):** While profiling our 3,685-entity SEC 10-K graph, we found that `SelfGraph._traverse()` fetches all outgoing edges of reached hub entities (`company:amt`, `company:spg` — 2,832 rows across 7 skip-paged queries) before discarding 97.4% of them in `_within()`. Restricting the induced-edge lookup to `from_in=missing, to_in=missing` returned the exact same 49 edges in 1 query and 25 rows (113x fewer rows, 4x faster on HydraDB 0.5.0).
 
 ---
 
@@ -75,6 +75,10 @@ Credit, high-yield, REIT, and M&A diligence teams do not want a chatbot that par
 
 Clone the repo and rerun every number yourself:
 
+**Repo:** https://github.com/cipoklean/filinggraph
+
 ```bash
+git clone https://github.com/cipoklean/filinggraph.git
+cd filinggraph
 make up && make ingest && make eval && make serve
 ```

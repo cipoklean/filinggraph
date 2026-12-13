@@ -6,7 +6,7 @@
 
 - **Track:** Prove It — the HydraDB Hackathon (Finance: SEC 10-K filing analysis, company and risk links)
 - **Headline benchmark (`make eval`):** **46.7% strict accuracy** vs **16.7% fair Vector RAG** (**+30.0 pts**, 95% CI `[+18.3%, +43.3%]`, 30 wins / 3 losses) and **25.0% Hybrid BM25+Dense RAG** (**+21.7 pts**, 95% CI `[+8.3%, +35.0%]`) on the same 410 SEC 10-K excerpts with the same QA model (`DeepSeek-V4.1-Flash`) and an independent cross-family judge (`z-ai/glm-5.3`)
-- **Docs:** [Benchmark Report](results/eval_report.md) · [Go-to-Market Memo](docs/GTM.md) · [X Article Draft](docs/X_ARTICLE.md)
+- **Docs:** [Benchmark Report](results/eval_report.md) · [Go-to-Market Memo](docs/GTM.md) · [X Article Draft](docs/X_ARTICLE.md) · [SelfGraph OSS Issue (#1407)](https://github.com/hydra-db/selfgraph/issues/1407)
 
 ---
 
@@ -169,6 +169,7 @@ filinggraph/
 │   └── questions.jsonl         # 371 official FinMultiHopQA Real Estate test questions
 ├── docs/
 │   ├── GTM.md                  # Buyer personas, pain, proposed pricing, GTM wedge
+│   ├── SELFGRAPH_OSS_ISSUE.md  # Upstream HydraDB perf issue (hydra-db/selfgraph#1407)
 │   └── X_ARTICLE.md            # Technical benchmark write-up
 ├── results/
 │   ├── eval_results.json       # Full raw 3-arm paired eval output (180 runs)

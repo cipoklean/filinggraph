@@ -4,7 +4,7 @@
 
 During `retrieve()`, `_traverse()` walks outward to `depth` and then loads the full unbounded adjacency of every reached frontier node (`missing`) only to immediately discard every edge whose opposite endpoint is outside `dist`:
 
-- Python: `src/selfgraph/retrieval.py:797-802`
+- Python: `src/selfgraph/retrieval.py:1034-1039`
 - TypeScript: `typescript/src/retrieval.ts:1282-1288`
 
 ```python
@@ -16,7 +16,7 @@ hubs = {n for n in dist if len(adjacency[n]) >= HUB_DEGREE}
 return dist, _within(relations.values(), dist), hubs
 ```
 
-When a seed entity connects to one or more high-degree hub nodes at `d == depth` (for example `company:amt` or `company:spg` in a 410-document SEC 10-K graph), `missing` includes those hubs. Calling `_neighbors(graph, ns, missing, as_of)` issues `match_edges(..., from_in=missing, to_in=None)` with `skip`-based pagination across **all** outgoing edges of those hubs — even when `depth=1` and `skip_hubs=True` — and then `_within(relations.values(), dist)` throws away >97% of the fetched rows.
+When a seed entity connects to one or more high-degree hub nodes at `d == depth` (for example `company:amt` or `company:spg` in a 410-document SEC 10-K graph), `missing` includes those hubs. Calling `_neighbors(graph, ns, missing, as_of)` issues `match_edges(..., from_in=missing, to_in=None)` with `skip`-based pagination across **all** outgoing edges of those hubs, even when `depth=1` and `skip_hubs=True`, and then `_within(relations.values(), dist)` throws away >97% of the fetched rows.
 
 Because `dist - missing` already had its full incident adjacency loaded during the BFS/DFS loop, the only induced edges among `dist` not already present in `relations` are edges with **both** endpoints inside `missing` (`from_in=missing, to_in=missing`).
 
@@ -38,22 +38,24 @@ Namespace with 410 SEC 10-K sources, 3,685 entities, and 4,463 relations (same q
 
 ```python
 import asyncio, time
-from selfgraph import HydraDBStore, SelfGraph
+from selfgraph import HydraDBStore, SelfGraph, entity_id
 
 async def main():
     store = HydraDBStore("bolt://127.0.0.1:17687", auth=TOKEN)
     async with SelfGraph(store=store, namespace="hub_repro") as g:
-        # 1. Create a hub company with 1,500 outgoing relations + 2 specific seed concepts linked to it
         hub = await g.entities.create("Acme Corp", "Company")
         s1 = await g.entities.create("Credit Facility", "FinancialInstrument")
         s2 = await g.entities.create("REIT Rule", "Regulation")
         await g.relations.create(hub.id, "ISSUES", s1.id)
         await g.relations.create(hub.id, "SUBJECT_TO", s2.id)
-        for i in range(1500):
-            leaf = await g.entities.create(f"Disclosure {i}", "Thing")
-            await g.relations.create(hub.id, "DISCLOSES", leaf.id)
+        await g.insert.facts({
+            "entities": [{"name": f"Disclosure {i}", "type": "Thing"} for i in range(250)],
+            "relations": [
+                {"from_entity": hub.id, "type": "DISCLOSES", "to_entity": entity_id("Thing", f"Disclosure {i}")}
+                for i in range(250)
+            ],
+        })
 
-        # 2. Wrap store.match_edges to count calls & rows during depth=1, skip_hubs=True
         calls, rows = 0, 0
         orig = g.store.match_edges
         async def traced(*a, **kw):
@@ -66,23 +68,24 @@ async def main():
 
         t0 = time.perf_counter()
         res = await g.retrieve(entity_ids=[s1.id, s2.id], strategy="ppr", depth=1, skip_hubs=True)
-        print(f"elapsed={time.perf_counter()-t0:.2f}s calls={calls} rows={rows} kept={len(res.subgraph.relations)}")
+        print(f"elapsed={time.perf_counter()-t0:.3f}s calls={calls} rows={rows} kept={len(res.subgraph.relations)}")
+        # Observed on HydraDB 0.5.0: elapsed=0.330s calls=5 rows=254 kept=2 (99.2% discarded)
 
 asyncio.run(main())
 ```
 
 ### Which SDK
 
-Both Python (`src/selfgraph/retrieval.py:797-802`) and TypeScript (`typescript/src/retrieval.ts:1282-1288`).
+Both (`src/selfgraph/retrieval.py:1034-1039` and `typescript/src/retrieval.ts:1282-1288`).
 
 ### Version or commit
 
-Verified against `main` at commit `8321e137` (2026-12-13) and installed `selfgraph` running against `ghcr.io/hydra-db/hydradb:latest` (v0.5.0).
+Verified against `main` at commit `4345e904` (2026-12-13) and installed `selfgraph` running against `ghcr.io/hydra-db/hydradb:latest` (v0.5.0).
 
 ### Proposed fix
 
-1. Fetch only induced edges among `missing` via `match_edges(..., from_in=missing, to_in=missing)` instead of calling unbounded `_neighbors(graph, ns, missing, as_of)`. Every edge between `dist - missing` and `missing` is already in `relations` from the traversal loop.
-2. Compute `hubs` only when `skip_hubs=True` (otherwise `hubs` is unused by callers), using a bounded degree probe (`limit=HUB_DEGREE`) rather than paginating all thousands of outgoing edges.
+1. Fetch only induced edges among `missing` via `match_edges(..., from_in=missing, to_in=missing)` instead of calling unbounded `_neighbors(graph, ns, missing, as_of)`. Every edge between `dist - missing` and `missing` is already in `relations` from the traversal loop (since `_neighbors` loads both outgoing and incoming edges for every expanded node in `dist - missing`).
+2. Compute `hubs` only when needed (`strategy == "ppr"` and `skip_hubs=True`; `bfs`, `dfs`, `ppr(skip_hubs=False)`, and `check_answerable` at `retrieval.py:2701` never use `hubs`), using a bounded degree probe (`limit=HUB_DEGREE`) rather than paginating all outgoing edges of every frontier hub.
 3. Add regression guard tests in both Python and TypeScript suites asserting `match_edges` row count stays `O(|induced edges|)` rather than `O(hub_degree)` when `retrieve(..., depth=1, skip_hubs=True)` reaches a hub.
 
 Happy to open the PR for both SDKs once `/approved`.
