@@ -1,0 +1,42 @@
+# HydraDB graph-node for FilingGraph — local development instance.
+# Plaintext Bolt/HTTP is enabled because this is a dev instance on localhost;
+# the bearer token is still required on every request.
+services:
+  graph-node:
+    image: ghcr.io/hydra-db/hydradb:latest
+    container_name: filinggraph-hydradb
+    restart: unless-stopped
+    environment:
+      CLOUD_PROVIDER: local
+      LOCAL_PATH: /data
+      GRAPH_NAMESPACE: local
+      GRAPH_ID: default
+      GRAPH_CELL_ID: cell-0
+      GRAPH_CELLS: cell-0
+      GRAPH_DATA_PATH: data
+      GRAPH_ALLOW_PLAINTEXT: "true"
+      GRAPH_AUTH_TOKEN_FILE: /run/auth-token
+      GRAPH_DATA_CACHE_BYTES: "67108864"
+      GRAPH_DATA_CACHE_DIR: /data/cache
+      GRAPH_NODE_ID: node-0
+      GRAPH_BOLT_ADDR: 0.0.0.0:7687
+      GRAPH_ADVERTISED_BOLT_ADDR: 127.0.0.1:17687
+      GRAPH_BOLT_NODE_ADDRESSES: node-0=127.0.0.1:17687
+      GRAPH_HTTP_ADDR: 0.0.0.0:8443
+      GRAPH_ADMIN_ADDR: 0.0.0.0:9090
+      RUST_MIN_STACK: "33554432"
+      RUST_LOG: info
+      HYDRADB_AUTH_TOKEN: ${HYDRADB_AUTH_TOKEN:-filinggraph-local-dev-token-32bytes}
+    volumes:
+      - ../.hydradb/store:/data
+      - ../.hydradb/auth-token:/run/auth-token:ro
+    ports:
+      - "127.0.0.1:17687:7687"  # Bolt
+      - "127.0.0.1:18443:8443"  # HTTP query API
+      - "127.0.0.1:19090:9090"  # admin /readyz /metrics
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9090/readyz >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s

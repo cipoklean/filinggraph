@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "filinggraph"
+version = "0.1.0"
+description = "SEC 10-K multi-hop & temporal diligence graph built on HydraDB and SelfGraph"
+requires-python = ">=3.10"
+dependencies = [
+    "selfgraph[llm]>=0.3.0",
+    "datasets>=3.0.0",
+    "pyarrow>=18.0.0",
+    "pandas>=2.2.0",
+    "sentence-transformers>=3.0.0",
+    "numpy>=1.26.0",
+    "httpx>=0.27.0",
+    "openai>=1.50.0",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "matplotlib>=3.9.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
