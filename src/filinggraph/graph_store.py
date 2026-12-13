@@ -20,7 +20,15 @@ from .config import DATA_DIR, Settings
 from .corpus import TICKER_TO_COMPANY, FilingChunk
 from .llm import OpenAICompatClient, _extract_json_object
 from .schema import EXTRACTION_INSTRUCTIONS, FINANCIAL_SCHEMA
-from .vector_rag import encode_corpus_cached
+from .vector_rag import encode_corpus_cached, pack_context_strict
+
+TEMPORAL_REL_TYPES: tuple[str, ...] = (
+    "MATURES_ON",
+    "HAS_CAPACITY",
+    "RENAMED_TO",
+    "HAS_REDEMPTION_TERM",
+    "MODIFIES",
+)
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -318,6 +326,7 @@ async def ingest_corpus_into_hydradb(
     total_entities = 0
     total_relations = 0
     warnings_count = 0
+    warning_codes: dict[str, int] = {}
 
     # Group by fiscal year so chronological supersession (FY22 -> FY23 -> FY24) is strictly respected!
     by_year: dict[int, list[FilingChunk]] = {}
@@ -379,6 +388,9 @@ async def ingest_corpus_into_hydradb(
                         total_entities += len(res.entities)
                         total_relations += len(res.relations)
                         warnings_count += len(res.warnings)
+                        for w in res.warnings:
+                            code = getattr(w, "code", None) or type(w).__name__
+                            warning_codes[str(code)] = warning_codes.get(str(code), 0) + 1
                         if ingested % 10 == 0 or (ingested + skipped) == len(chunks):
                             print(
                                 f"  [FY{fy}] progress={ingested + skipped}/{len(chunks)} "
@@ -398,15 +410,19 @@ async def ingest_corpus_into_hydradb(
     return {
         "ingested": ingested,
         "skipped": skipped,
+        "total_corpus_chunks": len(chunks),
+        "is_resume_run": skipped > 0,
         "failed": failed,
         "written_entities_sum": total_entities,
         "written_relations_sum": total_relations,
         "warnings": warnings_count,
+        "warning_codes": warning_codes,
         "graph_counts": counts,
         "llm_calls": sg_llm.calls,
         "prompt_tokens": sg_llm.prompt_tokens,
         "completion_tokens": sg_llm.completion_tokens,
         "cost_usd": sg_llm.cost_usd,
+        "cost_scope": "resume_run_only" if skipped > 0 else "full_corpus",
         "elapsed_s": time.perf_counter() - t0,
     }
 
@@ -423,6 +439,8 @@ class GraphPathEdge:
     invalidated_at: str | None
     properties: dict[str, Any] = field(default_factory=dict)
     source_uids: list[str] = field(default_factory=list)
+    invalidated_by: str | None = None
+    relation_id: str | None = None
 
 
 @dataclass
@@ -436,6 +454,10 @@ class GraphRetrievalOutput:
     seed_entities: list[dict[str, Any]]
     answerability: dict[str, Any]
     retrieval_s: float
+    graph_mode: str = "full"
+    supplied_graph_edges: list[GraphPathEdge] = field(default_factory=list)
+    graph_errors: list[str] = field(default_factory=list)
+    degraded: bool = False
 
 
 class FilingGraphRetriever:
@@ -656,6 +678,11 @@ class FilingGraphRetriever:
             sid = getattr(ev, "source_id", None)
             if sid and sid in self.chunk_by_uid and sid not in ev_uids:
                 ev_uids.append(sid)
+        sv = getattr(rel, "source_version", None)
+        if isinstance(sv, str) and sv in self._source_by_sv:
+            sv_uid = self._source_by_sv[sv]
+            if sv_uid not in ev_uids:
+                ev_uids.append(sv_uid)
         ev_time = None
         if getattr(rel, "event_time", None) is not None:
             ev_time = rel.event_time.isoformat()[:10] if hasattr(rel.event_time, "isoformat") else str(rel.event_time)[:10]
@@ -673,7 +700,132 @@ class FilingGraphRetriever:
             invalidated_at=inv_at,
             properties=dict(getattr(rel, "properties", None) or {}),
             source_uids=ev_uids,
+            invalidated_by=getattr(rel, "invalidated_by", None),
+            relation_id=getattr(rel, "id", None),
         )
+
+    def _raw_edge_to_graph_edge(self, raw: dict[str, Any]) -> GraphPathEdge:
+        from_id = str(raw.get("from_id") or "")
+        to_id = str(raw.get("to_id") or "")
+        rtype = str(raw.get("type") or "")
+        props = dict(raw.get("props") or {})
+        rel_id = props.get("id")
+        f_ent = self._entities_by_id.get(from_id)
+        t_ent = self._entities_by_id.get(to_id)
+
+        ev_uids: list[str] = []
+        if isinstance(rel_id, str) and rel_id:
+            ev_uids.extend(self._evidence_by_target.get(rel_id, []))
+        sv = props.get("source_version")
+        if isinstance(sv, str) and sv in self._source_by_sv:
+            sv_uid = self._source_by_sv[sv]
+            if sv_uid not in ev_uids:
+                ev_uids.append(sv_uid)
+
+        raw_ev_time = props.get("event_time")
+        ev_time = str(raw_ev_time)[:10] if raw_ev_time else None
+        raw_inv = props.get("invalidated_at")
+        inv_at = str(raw_inv)[:10] if raw_inv else None
+        inv_by = props.get("invalidated_by")
+        is_current = inv_at is None
+
+        user_props: dict[str, Any] = {}
+        raw_user_props = props.get("properties")
+        if isinstance(raw_user_props, str):
+            try:
+                parsed = json.loads(raw_user_props)
+                if isinstance(parsed, dict):
+                    user_props = parsed
+            except Exception:
+                user_props = {}
+        elif isinstance(raw_user_props, dict):
+            user_props = dict(raw_user_props)
+
+        return GraphPathEdge(
+            from_id=from_id,
+            from_name=f_ent.name if f_ent else from_id,
+            relation_type=rtype,
+            to_id=to_id,
+            to_name=t_ent.name if t_ent else to_id,
+            event_time=ev_time,
+            is_current=is_current,
+            invalidated_at=inv_at,
+            properties=user_props,
+            source_uids=ev_uids,
+            invalidated_by=str(inv_by) if inv_by else None,
+            relation_id=str(rel_id) if rel_id else None,
+        )
+
+    async def get_temporal_history(
+        self,
+        from_entity_ids: list[str],
+        *,
+        rel_types: tuple[str, ...] = TEMPORAL_REL_TYPES,
+        as_of: str | None = None,
+        limit_per_type: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Query HydraDB for BOTH current and superseded Entity->Entity edges grouped by (from_entity, relation_type).
+
+        SelfGraph's max_count=1 supersession creates a new relation id when the target entity changes
+        (e.g., maturity year 2026 -> 2029), invalidating the prior edge on the same (from_entity, type).
+        Grouping by (from_entity, type) across current_only=False surfaces all changed-target supersessions.
+        """
+        await self.load_catalog()
+        clean_ids = list(dict.fromkeys(eid for eid in from_entity_ids if eid))
+        if not clean_ids:
+            return []
+
+        as_of_cut = str(as_of)[:10] if as_of else None
+        grouped: dict[tuple[str, str], list[GraphPathEdge]] = {}
+        seen_sig: set[tuple[str, str, str, str | None, str | None]] = set()
+
+        async def _fetch_type(rtype: str) -> list[dict[str, Any]]:
+            return await self.graph.store.match_edges(
+                self.graph.namespace,
+                from_label="Entity",
+                to_label="Entity",
+                from_in=clean_ids,
+                type=rtype,
+                current_only=False,
+                limit=limit_per_type,
+            )
+
+        batches = await asyncio.gather(*[_fetch_type(rt) for rt in rel_types])
+        for batch in batches:
+            for raw in batch:
+                edge = self._raw_edge_to_graph_edge(raw)
+                if as_of_cut and edge.event_time and edge.event_time > as_of_cut:
+                    continue
+                sig = (edge.from_id, edge.relation_type, edge.to_id, edge.event_time, edge.invalidated_at)
+                if sig in seen_sig:
+                    continue
+                seen_sig.add(sig)
+                grouped.setdefault((edge.from_id, edge.relation_type), []).append(edge)
+
+        chains: list[dict[str, Any]] = []
+        for (fid, rtype), edges in grouped.items():
+            # Sort chronologically: oldest event_time first, superseded before current
+            edges.sort(key=lambda e: (e.event_time or "", 1 if e.is_current else 0, e.to_name))
+            has_superseded = any(not e.is_current for e in edges)
+            has_changed_target = len({e.to_id for e in edges}) > 1
+            f_ent = self._entities_by_id.get(fid)
+            current_edges = [e for e in edges if e.is_current]
+            latest = current_edges[-1] if current_edges else edges[-1]
+            chains.append(
+                {
+                    "from_id": fid,
+                    "from_name": f_ent.name if f_ent else fid,
+                    "relation_type": rtype,
+                    "current_to_id": latest.to_id,
+                    "current_to_name": latest.to_name,
+                    "has_superseded": has_superseded,
+                    "changed_target": has_changed_target,
+                    "version_count": len(edges),
+                    "versions": edges,
+                }
+            )
+        chains.sort(key=lambda c: (not c["changed_target"], not c["has_superseded"], -c["version_count"], c["from_name"], c["relation_type"]))
+        return chains
 
     async def retrieve(
         self,
@@ -683,160 +835,71 @@ class FilingGraphRetriever:
         max_context_chars: int = 18_000,
         as_of: str | None = None,
         run_answerability: bool = True,
+        graph_mode: str = "full",
+        strict_graph_errors: bool = False,
+        include_temporal: bool = True,
     ) -> GraphRetrievalOutput:
+        """Retrieve SEC 10-K evidence with controlled ablation modes.
+
+        graph_mode:
+          - "none": Matched non-graph control (identical focused BM25 + dense + company/year metadata + quotas; zero HydraDB graph boost or graph prompt facts).
+          - "evidence_only": Matched base + HydraDB 2-hop Evidence co-entity bridges (no live neighbors/find_path boost).
+          - "traversal_only": Matched base + live HydraDB neighbors / find_path / temporal history (no Evidence co-entity bridge boost).
+          - "full": Complete FilingGraph (matched base + HydraDB 2-hop Evidence bridges + live HydraDB neighbors / find_path / changed-target temporal supersession + graph evidence paths header).
+        """
+        if graph_mode not in ("full", "evidence_only", "traversal_only", "none"):
+            raise ValueError(f"Unsupported graph_mode: {graph_mode!r}")
+
         t0 = time.perf_counter()
-        await self.load_catalog()
+        graph_errors: list[str] = []
+
+        use_evidence = graph_mode in ("full", "evidence_only")
+        use_traversal = graph_mode in ("full", "traversal_only")
+
+        if graph_mode != "none":
+            try:
+                await self.load_catalog()
+            except Exception as exc:
+                msg = f"load_catalog failed: {exc}"
+                graph_errors.append(msg)
+                if strict_graph_errors:
+                    raise RuntimeError(msg) from exc
 
         q_vec = self.embedder.encoder.encode([query], normalize_embeddings=True, show_progress_bar=False)[0]
-
-        # 1. Multi-anchor entity resolution against the HydraDB entity catalog (exact aliases + cached MiniLM entity similarity)
-        exact_anchors = self._match_anchor_entities(query, max_anchors=10)
-        sem_anchors = self._semantic_anchor_entities(q_vec, top_n=8, min_sim=0.45)
-        matched_anchors: list[str] = list(exact_anchors)
-        for aid in sem_anchors:
-            if aid not in matched_anchors:
-                matched_anchors.append(aid)
-
         mentioned_tickers = self._detect_mentioned_tickers(query)
         mentioned_ticker_set = set(mentioned_tickers)
-        for tkr in mentioned_tickers:
-            cid = f"company:{tkr.lower()}"
-            if cid in self._entities_by_id and cid not in matched_anchors:
-                matched_anchors.append(cid)
-
-        def _is_co_hub(eid: str) -> bool:
-            return eid.startswith("company:") and eid.split(":", 1)[1].upper() in TICKER_TO_COMPANY
-
-        specific_anchors = [aid for aid in matched_anchors if not _is_co_hub(aid)]
-        hub_anchors = [aid for aid in matched_anchors if _is_co_hub(aid)]
-        seed_ids: list[str] = list(matched_anchors[:12])
-
-        # 2. Live HydraDB graph neighborhood traversal via SelfGraph (prioritize specific non-hub anchors: <0.1s each!)
-        relations_by_key: dict[tuple[str, int], Any] = {}
-        walked_neighbor_ids: set[str] = set()
-
-        async def _safe_neighbors(aid: str, lim: int):
-            try:
-                return aid, await self.graph.neighbors(
-                    aid,
-                    depth=1,
-                    direction="both",
-                    limit=lim,
-                    as_of=as_of,
-                )
-            except Exception:
-                return aid, None
-
-        nb_targets: list[tuple[str, int]] = [(aid, 50) for aid in specific_anchors[:8]] + [(hid, 25) for hid in hub_anchors[:2]]
-        nb_results = await asyncio.gather(*[_safe_neighbors(aid, lim) for aid, lim in nb_targets])
-        for aid, nb in nb_results:
-            if nb is None:
-                continue
-            for nitem in nb.neighbors:
-                self._entities_by_id[nitem.entity.id] = nitem.entity
-                walked_neighbor_ids.add(nitem.entity.id)
-            for rel in nb.relations:
-                relations_by_key[(rel.id, getattr(rel, "revision", 1))] = rel
-
-        # Parallelized temporal-version lookup for max_count=1 / temporal relations
-        superseded_edges: list[GraphPathEdge] = []
         mentioned_years = self._detect_mentioned_years(query)
-        if as_of is None:
-            temporal_rids: list[str] = []
-            seen_rids: set[str] = set()
-            for (rid, _), rel in relations_by_key.items():
-                if rid in seen_rids:
-                    continue
-                if rel.type in ("MATURES_ON", "HAS_CAPACITY", "RENAMED_TO", "HAS_REDEMPTION_TERM", "MODIFIES"):
-                    seen_rids.add(rid)
-                    temporal_rids.append(rid)
-                    if len(temporal_rids) >= 12:
-                        break
+        filing_years_mentioned = [y for y in mentioned_years if y in (2022, 2023, 2024)]
 
-            async def _safe_versions(rid: str):
-                try:
-                    return await self.graph.relations.versions(rid)
-                except Exception:
-                    return []
+        # Restrict eligible chunks if as_of is explicitly set (e.g. UI fiscal-year slider)
+        as_of_year: int | None = None
+        if as_of:
+            m_yr = _YEAR_RE.search(as_of)
+            if m_yr:
+                as_of_year = int(m_yr.group(1))
 
-            if temporal_rids:
-                ver_lists = await asyncio.gather(*[_safe_versions(rid) for rid in temporal_rids])
-                for vers in ver_lists:
-                    if len(vers) > 1:
-                        for v in vers:
-                            relations_by_key[(v.id, getattr(v, "revision", 1))] = v
-                            if not getattr(v, "is_current", True):
-                                superseded_edges.append(self._rel_to_edge(v))
-
-        # Parallelized shortest-path bridging in HydraDB between top specific anchors + mentioned company hubs (<=6 pairs)
-        connecting_paths: list[list[GraphPathEdge]] = []
-        path_chunk_bonus: dict[str, float] = {}
-        path_endpoints = (specific_anchors[:3] + hub_anchors[:2])[:4]
-        anchor_pairs = [
-            (path_endpoints[i], path_endpoints[j])
-            for i in range(len(path_endpoints))
-            for j in range(i + 1, len(path_endpoints))
-        ]
-
-        async def _safe_path(a: str, b: str):
-            # Cap depth=2 when either endpoint is a high-degree company hub to avoid O(d^3) hub blowup
-            d_max = 2 if (_is_co_hub(a) or _is_co_hub(b)) else 3
-            if _is_co_hub(a) and _is_co_hub(b):
-                return None
-            try:
-                return await self.graph.find_path(a, b, max_depth=d_max, direction="both", as_of=as_of)
-            except Exception:
-                return None
-
-        if anchor_pairs:
-            path_results = await asyncio.gather(*[_safe_path(a, b) for a, b in anchor_pairs])
-            for p in path_results:
-                if p and p.found and p.steps:
-                    path_edges: list[GraphPathEdge] = []
-                    for step in p.steps:
-                        self._entities_by_id[step.entity.id] = step.entity
-                        walked_neighbor_ids.add(step.entity.id)
-                        relations_by_key[(step.relation.id, getattr(step.relation, "revision", 1))] = step.relation
-                        ge = self._rel_to_edge(step.relation)
-                        path_edges.append(ge)
-                        for uid in ge.source_uids:
-                            path_chunk_bonus[uid] = path_chunk_bonus.get(uid, 0.0) + 0.35
-                    connecting_paths.append(path_edges)
-
-        # 3. Graph-inferred company affinity when query omits the company name (e.g. "2021 Multicurrency Credit Facility")
-        inferred_ticker_set: set[str] = set()
-        if not mentioned_ticker_set and specific_anchors:
-            co_votes: dict[str, float] = {}
-            for aid in specific_anchors[:5]:
-                ev_uids = self._evidence_by_target.get(aid, [])
-                if not ev_uids or len(ev_uids) > 25:
-                    continue
-                w = 1.0 / math.log(2.0 + len(ev_uids))
-                for u in ev_uids:
-                    tkr = self.chunk_by_uid[u].ticker
-                    co_votes[tkr] = co_votes.get(tkr, 0.0) + w
-            if co_votes:
-                tot_v = sum(co_votes.values())
-                top_tkr, top_v = max(co_votes.items(), key=lambda kv: kv[1])
-                if tot_v > 0 and top_v / tot_v >= 0.78:
-                    inferred_ticker_set.add(top_tkr)
-
-        active_ticker_set = mentioned_ticker_set or inferred_ticker_set
-
-        # Compute Graph-Evidence + Semantic + BM25 score per SEC 10-K chunk
+        # 1. IDENTICAL non-graph base scoring across ALL modes (matched_nograph vs graph arms)
         q_tok_list = _tokenize(query)
         q_tokens = set(q_tok_list)
         bm25_norm = self._bm25_scores(q_tok_list)
         dense_sims = self.chunk_embeddings @ np.asarray(q_vec, dtype=np.float32)
 
-        # For multi-company questions, also compute per-company focused BM25 + clause dense similarity
         co_focused_bm25: dict[str, dict[str, float]] = {}
         co_focused_dense: dict[str, np.ndarray] = {}
         if len(mentioned_tickers) >= 2:
-            co_name_tokens: dict[str, set[str]] = {}
-            for tkr in mentioned_tickers:
-                co_name_tokens[tkr] = set(_tokenize(f"{tkr} {TICKER_TO_COMPANY.get(tkr, '')}"))
-            clauses = [cl.strip() for cl in re.split(r"\b(?:and|while|whereas|versus|vs\.?|compared to|compared with)\b|[,;?]", query, flags=re.I) if cl.strip()]
+            co_name_tokens: dict[str, set[str]] = {
+                tkr: set(_tokenize(f"{tkr} {TICKER_TO_COMPANY.get(tkr, '')}"))
+                for tkr in mentioned_tickers
+            }
+            clauses = [
+                cl.strip()
+                for cl in re.split(
+                    r"\b(?:and|while|whereas|versus|vs\.?|compared to|compared with)\b|[,;?]",
+                    query,
+                    flags=re.I,
+                )
+                if cl.strip()
+            ]
             co_queries: list[tuple[str, str]] = []
             for tkr in mentioned_tickers:
                 other_toks: set[str] = set()
@@ -846,9 +909,9 @@ class FilingGraphRetriever:
                 other_toks -= co_name_tokens[tkr]
                 filtered_q = [t for t in q_tok_list if t not in other_toks]
                 co_focused_bm25[tkr] = self._bm25_scores(filtered_q)
-                # Keep shared clauses (no other company) + clauses mentioning this company
                 kept_clauses = [
-                    cl for cl in clauses
+                    cl
+                    for cl in clauses
                     if not (set(_tokenize(cl)) & other_toks) or (set(_tokenize(cl)) & co_name_tokens[tkr])
                 ]
                 co_q_text = " ".join(kept_clauses) if kept_clauses else query
@@ -861,97 +924,6 @@ class FilingGraphRetriever:
             for (tkr, _), vec in zip(co_queries, co_vecs):
                 co_focused_dense[tkr] = self.chunk_embeddings @ np.asarray(vec, dtype=np.float32)
 
-        filing_years_mentioned = [y for y in mentioned_years if y in (2022, 2023, 2024)]
-
-        # Restrict eligible chunks if as_of is explicitly set (e.g. UI fiscal-year slider)
-        as_of_year: int | None = None
-        if as_of:
-            m_yr = _YEAR_RE.search(as_of)
-            if m_yr:
-                as_of_year = int(m_yr.group(1))
-
-        # Score graph-evidence support per chunk from walked HydraDB relations, entities, paths, and bridges
-        graph_chunk_score: dict[str, float] = {}
-        chunk_matched_anchors: dict[str, set[str]] = {}
-        chunk_edges: dict[str, list[GraphPathEdge]] = {}
-
-        all_edges: list[GraphPathEdge] = []
-        for rel in relations_by_key.values():
-            ge = self._rel_to_edge(rel)
-            all_edges.append(ge)
-            edge_text = f"{ge.from_name} {ge.relation_type} {ge.to_name} {json.dumps(ge.properties)}"
-            e_tokens = set(_tokenize(edge_text))
-            overlap = len(q_tokens & e_tokens) / max(len(q_tokens), 1)
-            anchor_hit = (1 if ge.from_id in specific_anchors else 0) + (1 if ge.to_id in specific_anchors else 0)
-            rel_weight = 0.12 + 0.55 * overlap + 0.16 * anchor_hit
-            for uid in ge.source_uids:
-                co_mult = 0.25 if (active_ticker_set and self.chunk_by_uid[uid].ticker not in active_ticker_set) else 1.0
-                w = rel_weight * co_mult
-                graph_chunk_score[uid] = max(graph_chunk_score.get(uid, 0.0), w) + 0.03 * co_mult
-                chunk_edges.setdefault(uid, []).append(ge)
-                if ge.from_id in specific_anchors:
-                    chunk_matched_anchors.setdefault(uid, set()).add(ge.from_id)
-                if ge.to_id in specific_anchors:
-                    chunk_matched_anchors.setdefault(uid, set()).add(ge.to_id)
-
-        # Entity-level HydraDB subgraph provenance (anchors + 1-hop HydraDB neighbors) + Shared-Entity Bridges!
-        walked_entity_ids: list[str] = []
-        seen_w: set[str] = set()
-        for aid in specific_anchors:
-            if aid not in seen_w:
-                seen_w.add(aid)
-                walked_entity_ids.append(aid)
-        for nid in walked_neighbor_ids:
-            if nid not in seen_w and not _is_co_hub(nid):
-                seen_w.add(nid)
-                walked_entity_ids.append(nid)
-
-        bridge_bonus: dict[str, float] = {}
-        for eid in walked_entity_ids:
-            ent = self._entities_by_id.get(eid)
-            if ent is None or _is_co_hub(eid):
-                continue
-            ev_uids = self._evidence_by_target.get(eid, [])
-            if not ev_uids or len(ev_uids) > 45:
-                continue
-            ent_text = " ".join([ent.name] + list(ent.aliases or []))
-            ent_toks = set(_tokenize(ent_text))
-            ent_ov = len(q_tokens & ent_toks) / max(len(ent_toks), 1) if ent_toks else 0.0
-            idf_w = 1.0 / math.log(2.0 + len(ev_uids))
-            is_direct_anchor = eid in specific_anchors
-            ent_w = ((0.22 if is_direct_anchor else 0.08) + 0.55 * ent_ov) * idf_w
-            for uid in ev_uids:
-                co_mult = 0.25 if (active_ticker_set and self.chunk_by_uid[uid].ticker not in active_ticker_set) else 1.0
-                graph_chunk_score[uid] = graph_chunk_score.get(uid, 0.0) + ent_w * co_mult
-                if is_direct_anchor:
-                    chunk_matched_anchors.setdefault(uid, set()).add(eid)
-
-            # Shared-Entity Cross-Company Bridge
-            if len(mentioned_tickers) >= 2 and (ent_ov > 0.0 or is_direct_anchor):
-                matching_cos = {self.chunk_by_uid[u].ticker for u in ev_uids if self.chunk_by_uid[u].ticker in mentioned_ticker_set}
-                if len(matching_cos) >= 2:
-                    b_val = (0.30 + 0.25 * ent_ov) * idf_w
-                    for uid in ev_uids:
-                        if self.chunk_by_uid[uid].ticker in mentioned_ticker_set:
-                            bridge_bonus[uid] = max(bridge_bonus.get(uid, 0.0), b_val)
-
-            # Shared-Entity Cross-Year Bridge
-            if len(filing_years_mentioned) >= 2 and (ent_ov > 0.0 or is_direct_anchor):
-                yr_set = set(filing_years_mentioned)
-                matching_yrs = {
-                    self.chunk_by_uid[u].fiscal_year
-                    for u in ev_uids
-                    if self.chunk_by_uid[u].fiscal_year in yr_set
-                    and (not active_ticker_set or self.chunk_by_uid[u].ticker in active_ticker_set)
-                }
-                if len(matching_yrs) >= 2:
-                    b_val = (0.32 + 0.25 * ent_ov) * idf_w
-                    for uid in ev_uids:
-                        c = self.chunk_by_uid[uid]
-                        if c.fiscal_year in yr_set and (not active_ticker_set or c.ticker in active_ticker_set):
-                            bridge_bonus[uid] = max(bridge_bonus.get(uid, 0.0), b_val)
-
-        # First-pass base score per chunk
         base_score: dict[str, float] = {}
         for uid, chunk in self.chunk_by_uid.items():
             if as_of_year is not None and chunk.fiscal_year > as_of_year:
@@ -960,17 +932,14 @@ class FilingGraphRetriever:
             d_sim = float(dense_sims[idx])
             if chunk.ticker in co_focused_dense:
                 d_sim = 0.45 * d_sim + 0.55 * float(co_focused_dense[chunk.ticker][idx])
-            bm25_s = float(co_focused_bm25[chunk.ticker].get(uid, 0.0)) if chunk.ticker in co_focused_bm25 else float(bm25_norm.get(uid, 0.0))
-            g_score = (
-                min(graph_chunk_score.get(uid, 0.0), 1.15)
-                + min(path_chunk_bonus.get(uid, 0.0), 0.70)
-                + min(bridge_bonus.get(uid, 0.0), 0.55)
+            bm25_s = (
+                float(co_focused_bm25[chunk.ticker].get(uid, 0.0))
+                if chunk.ticker in co_focused_bm25
+                else float(bm25_norm.get(uid, 0.0))
             )
             co_bonus = 0.0
             if mentioned_ticker_set:
                 co_bonus = 0.16 if chunk.ticker in mentioned_ticker_set else -0.22
-            elif inferred_ticker_set:
-                co_bonus = 0.12 if chunk.ticker in inferred_ticker_set else -0.06
 
             fy_bonus = 0.0
             if len(filing_years_mentioned) == 1:
@@ -982,130 +951,344 @@ class FilingGraphRetriever:
                 else:
                     fy_bonus = -0.08
             elif len(filing_years_mentioned) >= 2:
-                if chunk.fiscal_year in filing_years_mentioned:
-                    fy_bonus = 0.16
-                else:
-                    fy_bonus = -0.06
+                fy_bonus = 0.16 if chunk.fiscal_year in filing_years_mentioned else -0.06
             elif mentioned_years:
                 if any((y + 1) == chunk.fiscal_year for y in mentioned_years if y < 2022):
                     fy_bonus = 0.08
 
-            base_score[uid] = 0.36 * g_score + 0.30 * d_sim + 0.34 * bm25_s + co_bonus + fy_bonus
+            base_score[uid] = 0.30 * d_sim + 0.70 * bm25_s + co_bonus + fy_bonus
 
-        # 3b. 2-Hop HydraDB Entity-Bridge Expansion from top seed chunks (Chunk_A <-[Evidence]- Rare Entity -[Evidence]-> Chunk_B)
-        # Connects cross-year twin disclosures (FY23 <-> FY24), cross-company shared concepts, and intra-doc footnotes!
-        hop2_bonus: dict[str, float] = {}
-        seed_chunks: list[str] = []
-        if len(mentioned_tickers) >= 2:
+        is_multi_co = len(mentioned_tickers) >= 2
+        is_multi_yr = (not is_multi_co) and len(filing_years_mentioned) >= 2
+
+        # 2. Pure matched non-graph control short-circuit (zero HydraDB calls, identical quotas & strict packer)
+        if graph_mode == "none":
+            selected_uids: list[str] = []
+
+            def _pick_nograph(predicate) -> str | None:
+                best_uid, best_val = None, -1e9
+                for uid, val in base_score.items():
+                    if uid in selected_uids:
+                        continue
+                    if predicate(self.chunk_by_uid[uid]):
+                        if val > best_val:
+                            best_val, best_uid = val, uid
+                if best_uid is not None:
+                    selected_uids.append(best_uid)
+                return best_uid
+
+            if is_multi_co:
+                per_co = max(1, min(3, top_k // len(mentioned_tickers)))
+                for _ in range(per_co):
+                    for tkr in mentioned_tickers:
+                        if len(selected_uids) >= top_k:
+                            break
+                        _pick_nograph(lambda c, t=tkr: c.ticker == t)
+            if is_multi_yr and len(selected_uids) < top_k:
+                per_yr = max(1, min(3, (top_k - len(selected_uids)) // len(filing_years_mentioned)))
+                for _ in range(per_yr):
+                    for yr in filing_years_mentioned:
+                        if len(selected_uids) >= top_k:
+                            break
+                        if mentioned_ticker_set:
+                            _pick_nograph(lambda c, y=yr: c.fiscal_year == y and c.ticker in mentioned_ticker_set)
+                        else:
+                            _pick_nograph(lambda c, y=yr: c.fiscal_year == y)
+            for uid, _ in sorted(base_score.items(), key=lambda kv: -kv[1]):
+                if len(selected_uids) >= top_k:
+                    break
+                if uid not in selected_uids:
+                    selected_uids.append(uid)
+
+            picked_chunks = [self.chunk_by_uid[u] for u in selected_uids]
+            picked_scores = [base_score[u] for u in selected_uids]
+            final_chunks, final_scores, context = pack_context_strict(picked_chunks, picked_scores, max_context_chars)
+            return GraphRetrievalOutput(
+                chunks=final_chunks,
+                chunk_scores=final_scores,
+                context=context,
+                graph_edges=[],
+                connecting_paths=[],
+                superseded_edges=[],
+                seed_entities=[],
+                answerability={"verdict": "skipped", "reason": "graph_mode=none"},
+                retrieval_s=time.perf_counter() - t0,
+                graph_mode="none",
+                supplied_graph_edges=[],
+                graph_errors=[],
+                degraded=False,
+            )
+
+        def _is_co_hub(eid: str) -> bool:
+            return eid.startswith("company:") and eid.split(":", 1)[1].upper() in TICKER_TO_COMPANY
+
+        # 3. Seed chunks for topology-clean HydraDB 2-hop Evidence co-entity bridge expansion
+        seed_chunks: list[tuple[str, float]] = []
+        if is_multi_co:
             for tkr in mentioned_tickers:
                 co_top = sorted(
                     ((u, s) for u, s in base_score.items() if self.chunk_by_uid[u].ticker == tkr),
                     key=lambda kv: -kv[1],
                 )[:2]
-                seed_chunks.extend(u for u, _ in co_top)
-        elif len(filing_years_mentioned) >= 2:
+                seed_chunks.extend(co_top)
+        elif is_multi_yr:
             for yr in filing_years_mentioned:
                 yr_top = sorted(
                     (
                         (u, s)
                         for u, s in base_score.items()
                         if self.chunk_by_uid[u].fiscal_year == yr
-                        and (not active_ticker_set or self.chunk_by_uid[u].ticker in active_ticker_set)
+                        and (not mentioned_ticker_set or self.chunk_by_uid[u].ticker in mentioned_ticker_set)
                     ),
                     key=lambda kv: -kv[1],
                 )[:2]
-                seed_chunks.extend(u for u, _ in yr_top)
+                seed_chunks.extend(yr_top)
         else:
-            top_u = sorted(base_score.items(), key=lambda kv: -kv[1])[:2]
-            seed_chunks.extend(u for u, _ in top_u)
+            seed_chunks = sorted(base_score.items(), key=lambda kv: -kv[1])[:2]
 
-        for s_uid in seed_chunks:
-            s_chunk = self.chunk_by_uid[s_uid]
-            for eid in self._entities_by_chunk.get(s_uid, []):
-                if _is_co_hub(eid):
-                    continue
-                ev_uids = self._evidence_by_target.get(eid, [])
-                if len(ev_uids) < 2 or len(ev_uids) > 18:
-                    continue
-                idf_w = 1.0 / math.log(2.0 + len(ev_uids))
-                for t_uid in ev_uids:
-                    if t_uid == s_uid or t_uid not in base_score:
+        # 4. HydraDB 2-Hop Evidence Co-Entity Bridges (Chunk_A <-[Evidence]- Rare Canonical Entity -[Evidence]-> Chunk_B)
+        graph_boost: dict[str, float] = {}
+        if use_evidence and not graph_errors:
+            for rank_i, (s_uid, _) in enumerate(seed_chunks):
+                s_chunk = self.chunk_by_uid[s_uid]
+                s_conf = 1.0 if rank_i == 0 else 0.7
+                for eid in self._entities_by_chunk.get(s_uid, []):
+                    if _is_co_hub(eid):
                         continue
-                    t_chunk = self.chunk_by_uid[t_uid]
-                    # Cross-year twin (same company, different mentioned fiscal year)
+                    ev_uids = self._evidence_by_target.get(eid, [])
+                    df = len(ev_uids)
+                    if df < 2 or df > 12:
+                        continue
+                    ent = self._entities_by_id.get(eid)
+                    type_mul = 0.45 if (ent and ent.type == "Thing") else 1.0
+                    ent_toks = set(_tokenize(ent.name + " " + " ".join(ent.aliases or []))) if ent else set()
+                    ov = len(ent_toks & q_tokens)
+                    q_mul = 1.45 if ov >= 2 else (1.15 if ov == 1 else 0.75)
+                    idf_w = s_conf * type_mul * q_mul / math.log(2.0 + df)
+                    for t_uid in ev_uids:
+                        if t_uid == s_uid or t_uid not in base_score:
+                            continue
+                        t_chunk = self.chunk_by_uid[t_uid]
+                        if is_multi_co:
+                            if t_chunk.ticker != s_chunk.ticker and t_chunk.ticker in mentioned_ticker_set:
+                                graph_boost[t_uid] = graph_boost.get(t_uid, 0.0) + 0.08 * idf_w
+                            elif df <= 6 and t_chunk.ticker == s_chunk.ticker and t_chunk.page_id != s_chunk.page_id:
+                                graph_boost[t_uid] = graph_boost.get(t_uid, 0.0) + 0.05 * idf_w
+                        elif is_multi_yr:
+                            if (
+                                t_chunk.ticker == s_chunk.ticker
+                                and t_chunk.fiscal_year != s_chunk.fiscal_year
+                                and t_chunk.fiscal_year in filing_years_mentioned
+                            ):
+                                graph_boost[t_uid] = graph_boost.get(t_uid, 0.0) + 0.09 * idf_w
+                        else:
+                            if (
+                                df <= 8
+                                and t_chunk.ticker == s_chunk.ticker
+                                and t_chunk.fiscal_year == s_chunk.fiscal_year
+                                and t_chunk.page_id != s_chunk.page_id
+                            ):
+                                graph_boost[t_uid] = graph_boost.get(t_uid, 0.0) + 0.18 * idf_w
+                            elif (
+                                df <= 6
+                                and t_chunk.ticker == s_chunk.ticker
+                                and t_chunk.fiscal_year != s_chunk.fiscal_year
+                                and not filing_years_mentioned
+                            ):
+                                graph_boost[t_uid] = graph_boost.get(t_uid, 0.0) + 0.08 * idf_w
+
+        # 5. Live HydraDB Graph Traversal (neighbors, find_path, and changed-target (from_entity, type) temporal supersession)
+        exact_anchors = self._match_anchor_entities(query, max_anchors=10) if not graph_errors else []
+        sem_anchors = self._semantic_anchor_entities(q_vec, top_n=8, min_sim=0.45) if not graph_errors else []
+        matched_anchors: list[str] = list(exact_anchors)
+        for aid in sem_anchors:
+            if aid not in matched_anchors:
+                matched_anchors.append(aid)
+        for tkr in mentioned_tickers:
+            cid = f"company:{tkr.lower()}"
+            if cid in self._entities_by_id and cid not in matched_anchors:
+                matched_anchors.append(cid)
+
+        # Also seed anchor entities from top seed chunks so non-named concepts still traverse HydraDB!
+        for s_uid, _ in seed_chunks[:2]:
+            for eid in self._entities_by_chunk.get(s_uid, []):
+                if not _is_co_hub(eid) and eid not in matched_anchors and self._entity_chunk_df.get(eid, 0) <= 10:
+                    ent = self._entities_by_id.get(eid)
+                    if ent and ent.type != "Thing":
+                        matched_anchors.append(eid)
+                        if len(matched_anchors) >= 14:
+                            break
+            if len(matched_anchors) >= 14:
+                break
+
+        specific_anchors = [aid for aid in matched_anchors if not _is_co_hub(aid)]
+        hub_anchors = [aid for aid in matched_anchors if _is_co_hub(aid)]
+        seed_ids: list[str] = list(matched_anchors[:12])
+
+        relations_by_key: dict[tuple[str, int], Any] = {}
+        walked_neighbor_ids: set[str] = set()
+        superseded_edges: list[GraphPathEdge] = []
+        connecting_paths: list[list[GraphPathEdge]] = []
+        chunk_edges: dict[str, list[GraphPathEdge]] = {}
+        traversal_boost: dict[str, float] = {}
+
+        if use_traversal and not graph_errors:
+            async def _safe_neighbors(aid: str, lim: int):
+                try:
+                    return aid, await self.graph.neighbors(
+                        aid,
+                        depth=1,
+                        direction="both",
+                        limit=lim,
+                        as_of=as_of,
+                    )
+                except Exception as exc:
+                    msg = f"neighbors({aid}) failed: {exc}"
+                    graph_errors.append(msg)
+                    if strict_graph_errors:
+                        raise RuntimeError(msg) from exc
+                    return aid, None
+
+            nb_targets: list[tuple[str, int]] = [(aid, 40) for aid in specific_anchors[:6]] + [
+                (hid, 20) for hid in hub_anchors[:1]
+            ]
+            if nb_targets:
+                nb_results = await asyncio.gather(*[_safe_neighbors(aid, lim) for aid, lim in nb_targets])
+                for aid, nb in nb_results:
+                    if nb is None:
+                        continue
+                    for nitem in nb.neighbors:
+                        self._entities_by_id[nitem.entity.id] = nitem.entity
+                        walked_neighbor_ids.add(nitem.entity.id)
+                    for rel in nb.relations:
+                        relations_by_key[(rel.id, getattr(rel, "revision", 1))] = rel
+
+            # Changed-target temporal supersession lookup via HydraDB store.match_edges(..., current_only=False)
+            # Only inspect specific non-hub anchors (never company hubs like company:amt) to avoid unrelated entity noise
+            if include_temporal and as_of is None:
+                temporal_from_ids: list[str] = list(dict.fromkeys(specific_anchors[:6]))
+                for rel in relations_by_key.values():
                     if (
-                        len(filing_years_mentioned) >= 2
-                        and t_chunk.ticker == s_chunk.ticker
-                        and t_chunk.fiscal_year != s_chunk.fiscal_year
-                        and t_chunk.fiscal_year in filing_years_mentioned
+                        rel.type in TEMPORAL_REL_TYPES
+                        and not _is_co_hub(rel.from_entity)
+                        and rel.from_entity not in temporal_from_ids
                     ):
-                        hop2_bonus[t_uid] = hop2_bonus.get(t_uid, 0.0) + 0.14 * idf_w
-                    # Cross-company peer bridge (different mentioned company sharing rare concept)
-                    elif (
-                        len(mentioned_tickers) >= 2
-                        and t_chunk.ticker != s_chunk.ticker
-                        and t_chunk.ticker in mentioned_ticker_set
-                    ):
-                        hop2_bonus[t_uid] = hop2_bonus.get(t_uid, 0.0) + 0.12 * idf_w
-                    # Intra-doc footnote bridge (same filing, different page sharing rare entity df<=10)
-                    elif (
-                        len(ev_uids) <= 10
-                        and t_chunk.ticker == s_chunk.ticker
-                        and t_chunk.fiscal_year == s_chunk.fiscal_year
-                        and t_chunk.page_id != s_chunk.page_id
-                    ):
-                        hop2_bonus[t_uid] = hop2_bonus.get(t_uid, 0.0) + 0.11 * idf_w
+                        temporal_from_ids.append(rel.from_entity)
+                        if len(temporal_from_ids) >= 10:
+                            break
+                if temporal_from_ids:
+                    try:
+                        chains = await self.get_temporal_history(temporal_from_ids, as_of=as_of, limit_per_type=60)
+                        for ch in chains:
+                            if ch["has_superseded"]:
+                                for edge in ch["versions"]:
+                                    if not edge.is_current:
+                                        superseded_edges.append(edge)
+                                    for uid in edge.source_uids:
+                                        if uid in self.chunk_by_uid:
+                                            chunk_edges.setdefault(uid, []).append(edge)
+                    except Exception as exc:
+                        msg = f"get_temporal_history failed: {exc}"
+                        graph_errors.append(msg)
+                        if strict_graph_errors:
+                            raise RuntimeError(msg) from exc
 
-        combined: dict[str, float] = {
-            uid: s + min(hop2_bonus.get(uid, 0.0), 0.28)
-            for uid, s in base_score.items()
-        }
+            # Parallelized shortest-path bridging in HydraDB between top specific anchors + mentioned company hubs
+            path_endpoints = (specific_anchors[:3] + hub_anchors[:1])[:4]
+            anchor_pairs = [
+                (path_endpoints[i], path_endpoints[j])
+                for i in range(len(path_endpoints))
+                for j in range(i + 1, len(path_endpoints))
+            ]
 
-        # 4. Multi-Anchor & Multi-Company & Multi-Year Balanced Selection (STRICTLY capped at top_k!)
-        selected_uids: list[str] = []
+            async def _safe_path(a: str, b: str):
+                if _is_co_hub(a) and _is_co_hub(b):
+                    return None
+                d_max = 2 if (_is_co_hub(a) or _is_co_hub(b)) else 3
+                try:
+                    return await self.graph.find_path(a, b, max_depth=d_max, direction="both", as_of=as_of)
+                except Exception as exc:
+                    msg = f"find_path({a}, {b}) failed: {exc}"
+                    graph_errors.append(msg)
+                    if strict_graph_errors:
+                        raise RuntimeError(msg) from exc
+                    return None
 
-        def _pick_best(predicate) -> str | None:
-            best_uid = None
-            best_val = -1e9
-            for uid, val in combined.items():
+            if anchor_pairs:
+                path_results = await asyncio.gather(*[_safe_path(a, b) for a, b in anchor_pairs])
+                for p in path_results:
+                    if p and p.found and p.steps:
+                        path_edges: list[GraphPathEdge] = []
+                        for step in p.steps:
+                            self._entities_by_id[step.entity.id] = step.entity
+                            walked_neighbor_ids.add(step.entity.id)
+                            relations_by_key[(step.relation.id, getattr(step.relation, "revision", 1))] = step.relation
+                            ge = self._rel_to_edge(step.relation)
+                            path_edges.append(ge)
+                            for uid in ge.source_uids:
+                                if uid in base_score:
+                                    traversal_boost[uid] = traversal_boost.get(uid, 0.0) + 0.02
+                        connecting_paths.append(path_edges)
+
+            # Map walked neighborhood relations onto their source chunks for provenance & traversal_only scoring
+            for rel in relations_by_key.values():
+                ge = self._rel_to_edge(rel)
+                edge_text = f"{ge.from_name} {ge.relation_type} {ge.to_name}"
+                e_ov = len(q_tokens & set(_tokenize(edge_text)))
+                for uid in ge.source_uids:
+                    if uid in self.chunk_by_uid:
+                        chunk_edges.setdefault(uid, []).append(ge)
+                        if not use_evidence and e_ov > 0 and uid in base_score:
+                            traversal_boost[uid] = traversal_boost.get(uid, 0.0) + 0.02 * min(e_ov, 3)
+
+        # Combine matched base + bounded HydraDB Evidence co-entity bridge boost
+        # (In "full" mode, live neighbors/find_path/temporal history supply structured paths, supersession,
+        # and provenance without displacing proven 2-hop Evidence bridge chunk rankings; "traversal_only" isolates traversal.)
+        combined: dict[str, float] = {}
+        for uid, s in base_score.items():
+            g_ev = min(graph_boost.get(uid, 0.0), 0.30) if use_evidence else 0.0
+            g_tr = min(traversal_boost.get(uid, 0.0), 0.18) if (use_traversal and not use_evidence) else 0.0
+            combined[uid] = s + g_ev + g_tr
+
+        # 6. IDENTICAL Balanced Bucket Selection with Hop-1 Protection across ALL topologies!
+        selected_uids = []
+
+        def _pick_from(predicate, score_map: dict[str, float]) -> str | None:
+            best_uid, best_val = None, -1e9
+            for uid, val in score_map.items():
                 if uid in selected_uids:
                     continue
-                if predicate(self.chunk_by_uid[uid], uid):
+                if predicate(self.chunk_by_uid[uid]):
                     if val > best_val:
-                        best_val = val
-                        best_uid = uid
+                        best_val, best_uid = val, uid
             if best_uid is not None:
                 selected_uids.append(best_uid)
             return best_uid
 
-        # 4a. Cross-company: guarantee balanced evidence for EACH mentioned company (graph score already baked into combined)
-        if len(mentioned_tickers) >= 2:
+        if is_multi_co:
             per_co = max(1, min(3, top_k // len(mentioned_tickers)))
-            for _ in range(per_co):
+            for r_i in range(per_co):
+                s_map = base_score if r_i == 0 else combined
                 for tkr in mentioned_tickers:
                     if len(selected_uids) >= top_k:
                         break
-                    _pick_best(lambda c, u, t=tkr: c.ticker == t)
-
-        # 4b. Cross-year: guarantee balanced evidence across EACH mentioned filing year
-        if len(filing_years_mentioned) >= 2 and len(selected_uids) < top_k:
-            per_yr = max(1, min(3, (top_k - len(selected_uids)) // len(filing_years_mentioned)))
-            for _ in range(per_yr):
+                    _pick_from(lambda c, t=tkr: c.ticker == t, s_map)
+        elif is_multi_yr:
+            per_yr = max(1, min(3, top_k // len(filing_years_mentioned)))
+            for r_i in range(per_yr):
+                s_map = base_score if r_i == 0 else combined
                 for yr in filing_years_mentioned:
                     if len(selected_uids) >= top_k:
                         break
-                    if active_ticker_set:
-                        _pick_best(lambda c, u, y=yr: c.fiscal_year == y and c.ticker in active_ticker_set)
+                    if mentioned_ticker_set:
+                        _pick_from(lambda c, y=yr: c.fiscal_year == y and c.ticker in mentioned_ticker_set, s_map)
                     else:
-                        _pick_best(lambda c, u, y=yr: c.fiscal_year == y)
+                        _pick_from(lambda c, y=yr: c.fiscal_year == y, s_map)
+        else:
+            # Intra-doc / single-bucket: protect #1 direct hit in slot [1], let HydraDB Evidence bridges lift Hop-2/3 into [2..k]
+            if seed_chunks and top_k >= 1:
+                selected_uids.append(seed_chunks[0][0])
 
-        # 4c. Ensure top specific non-company anchors reached in HydraDB get at least one evidence chunk
-        for aid in specific_anchors[:4]:
-            if len(selected_uids) >= top_k:
-                break
-            _pick_best(lambda c, u, a=aid: a in chunk_matched_anchors.get(u, set()))
-
-        # 4d. Fill remaining slots up to top_k by highest combined graph+semantic score
         for uid, _ in sorted(combined.items(), key=lambda kv: -kv[1]):
             if len(selected_uids) >= top_k:
                 break
@@ -1115,57 +1298,75 @@ class FilingGraphRetriever:
         picked_chunks = [self.chunk_by_uid[u] for u in selected_uids]
         picked_scores = [combined[u] for u in selected_uids]
 
-        # 5. Build compact HydraDB Graph Evidence Path header + numbered source passages within EXACT same max_context_chars!
+        # 7. Assemble strictly chunk-grounded Graph Evidence Paths (100% backed by selected_uids & mentioned companies!)
+        selected_uid_set = set(selected_uids)
+
+        def _edge_is_grounded(e: GraphPathEdge) -> bool:
+            if not e.source_uids:
+                return False
+            backed = [u for u in e.source_uids if u in selected_uid_set]
+            if not backed:
+                return False
+            if mentioned_ticker_set:
+                if _is_co_hub(e.from_id) and e.from_id.split(":", 1)[1].upper() not in mentioned_ticker_set:
+                    return False
+                if _is_co_hub(e.to_id) and e.to_id.split(":", 1)[1].upper() not in mentioned_ticker_set:
+                    return False
+                if not any(self.chunk_by_uid[u].ticker in mentioned_ticker_set for u in backed if u in self.chunk_by_uid):
+                    return False
+            return True
+
         selected_edges: list[GraphPathEdge] = []
-        seen_edge_sig: set[tuple[str, str, str, str | None]] = set()
-        # Connecting path edges first, then edges backing our selected chunks
+        seen_edge_sig: set[tuple[str, str, str, str | None, bool]] = set()
         for p in connecting_paths:
             for e in p:
-                sig = (e.from_id, e.relation_type, e.to_id, e.event_time)
+                if not _edge_is_grounded(e):
+                    continue
+                sig = (e.from_id, e.relation_type, e.to_id, e.event_time, e.is_current)
                 if sig not in seen_edge_sig:
                     seen_edge_sig.add(sig)
                     selected_edges.append(e)
         for uid in selected_uids:
             for e in chunk_edges.get(uid, []):
-                sig = (e.from_id, e.relation_type, e.to_id, e.event_time)
+                if not _edge_is_grounded(e):
+                    continue
+                sig = (e.from_id, e.relation_type, e.to_id, e.event_time, e.is_current)
                 if sig not in seen_edge_sig:
                     seen_edge_sig.add(sig)
                     selected_edges.append(e)
 
+        # Pack numbered SEC 10-K excerpts FIRST so graph annotations NEVER displace or truncate retrieved excerpts,
+        # then append compact chunk-grounded HydraDB Graph Evidence Paths within remaining strict max_context_chars budget!
+        final_chunks, final_scores, chunk_context = pack_context_strict(
+            picked_chunks,
+            picked_scores,
+            max_context_chars,
+        )
+
+        supplied_graph_edges: list[GraphPathEdge] = []
         graph_lines: list[str] = []
-        for idx_g, e in enumerate(selected_edges[:12], start=1):
-            status = "CURRENT" if e.is_current else f"SUPERSEDED {e.invalidated_at or ''}".strip()
-            yr_tag = e.event_time[:4] if e.event_time else "n/a"
-            prop_s = ""
-            if e.properties:
-                trimmed = {k: str(v)[:60] for k, v in list(e.properties.items())[:4]}
-                prop_s = " " + json.dumps(trimmed, ensure_ascii=False)
-            graph_lines.append(f"[G{idx_g}] ({yr_tag}, {status}) {e.from_name} -[{e.relation_type}]-> {e.to_name}{prop_s}")
+        remaining_budget = max_context_chars - len(chunk_context)
+        if remaining_budget > 120 and selected_edges:
+            footer_prefix = "\n\nHYDRADB GRAPH EVIDENCE PATHS (grounded in excerpts above):"
+            used_footer = len(footer_prefix)
+            for e in selected_edges[:8]:
+                status = "CURRENT" if e.is_current else f"SUPERSEDED {e.invalidated_at or ''}".strip()
+                yr_tag = e.event_time[:4] if e.event_time else "n/a"
+                prop_s = ""
+                if e.properties:
+                    trimmed = {k: str(v)[:50] for k, v in list(e.properties.items())[:3]}
+                    prop_s = " " + json.dumps(trimmed, ensure_ascii=False)
+                line = f"\n[G{len(supplied_graph_edges) + 1}] ({yr_tag}, {status}) {e.from_name} -[{e.relation_type}]-> {e.to_name}{prop_s}"
+                if used_footer + len(line) > remaining_budget:
+                    break
+                used_footer += len(line)
+                graph_lines.append(line)
+                supplied_graph_edges.append(e)
+            context = chunk_context + footer_prefix + "".join(graph_lines) if graph_lines else chunk_context
+        else:
+            context = chunk_context
 
-        parts: list[str] = []
-        used = 0
-        if graph_lines:
-            header_block = "HYDRADB GRAPH EVIDENCE PATHS:\n" + "\n".join(graph_lines)
-            parts.append(header_block)
-            used += len(header_block) + 2
-
-        final_chunks: list[FilingChunk] = []
-        final_scores: list[float] = []
-        for rank, (chunk, score) in enumerate(zip(picked_chunks, picked_scores), start=1):
-            block = f"[{rank}] {chunk.formatted_text()}"
-            if used + len(block) > max_context_chars and final_chunks:
-                remaining = max_context_chars - used
-                if remaining > 400:
-                    parts.append(block[:remaining] + "\n...[truncated]")
-                    final_chunks.append(chunk)
-                    final_scores.append(score)
-                break
-            parts.append(block)
-            final_chunks.append(chunk)
-            final_scores.append(score)
-            used += len(block) + 2
-
-        # 6. Zero-LLM HydraDB graph connectivity / answerability verdict from walked subgraph
+        # 8. Zero-LLM HydraDB graph connectivity / answerability verdict from walked subgraph + chunk backing
         ans_info: dict[str, Any]
         if not run_answerability:
             ans_info = {"verdict": "skipped"}
@@ -1173,7 +1374,10 @@ class FilingGraphRetriever:
             backed_anchors = [aid for aid in specific_anchors[:6] if self._evidence_by_target.get(aid)]
             missing_anchors = [aid for aid in specific_anchors[:6] if not self._evidence_by_target.get(aid)]
             connected = bool(connecting_paths) or (len(backed_anchors) >= 1 and len(selected_edges) >= 2)
-            if selected_edges and not missing_anchors and (connected or len(specific_anchors) <= 1):
+            has_chunk_evidence = bool(final_chunks)
+            if not has_chunk_evidence:
+                verdict = "unanswerable"
+            elif selected_edges and not missing_anchors and (connected or len(specific_anchors) <= 1):
                 verdict = "answerable"
             elif selected_edges or backed_anchors:
                 verdict = "partial"
@@ -1200,11 +1404,15 @@ class FilingGraphRetriever:
         return GraphRetrievalOutput(
             chunks=final_chunks,
             chunk_scores=final_scores,
-            context="\n\n".join(parts),
+            context=context,
             graph_edges=selected_edges[:24],
             connecting_paths=connecting_paths[:6],
             superseded_edges=superseded_edges[:12],
             seed_entities=seed_dicts,
             answerability=ans_info,
             retrieval_s=time.perf_counter() - t0,
+            graph_mode=graph_mode,
+            supplied_graph_edges=supplied_graph_edges,
+            graph_errors=graph_errors,
+            degraded=bool(graph_errors),
         )

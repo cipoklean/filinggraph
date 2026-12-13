@@ -70,5 +70,7 @@
   "prompt_tokens": 1281068,
   "completion_tokens": 438576,
   "cost_usd": 0.3935624000000001,
+  "cost_scope": "resume_run_only",
+  "cost_note": "Covers the 275 chunks ingested in this resume pass (135 already-ingested chunks skipped); proportional estimate for a fresh 410-chunk ingest is ~$0.59.",
   "elapsed_s": 6306.545956611983
 }

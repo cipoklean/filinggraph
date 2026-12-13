@@ -29,29 +29,57 @@ class VectorRetrievalResult:
     retrieval_s: float
 
 
-def _format_packed_context(
+_TRUNC_MARKER = "\n...[truncated]"
+
+
+def pack_context_strict(
     chunks: list[FilingChunk],
     scores: list[float],
     max_context_chars: int,
+    *,
+    header: str = "",
 ) -> tuple[list[FilingChunk], list[float], str]:
+    """Shared budget-aware context packer guaranteed never to exceed max_context_chars."""
     picked_chunks: list[FilingChunk] = []
     picked_scores: list[float] = []
     parts: list[str] = []
     used = 0
+    if header:
+        if len(header) > max_context_chars:
+            keep_h = max(0, max_context_chars - len(_TRUNC_MARKER))
+            header = header[:keep_h] + (_TRUNC_MARKER if max_context_chars >= len(_TRUNC_MARKER) else "")
+        parts.append(header)
+        used = len(header)
+
     for rank, (chunk, score) in enumerate(zip(chunks, scores), start=1):
         block = f"[{rank}] {chunk.formatted_text()}"
-        if used + len(block) > max_context_chars and parts:
-            remaining = max_context_chars - used
-            if remaining > 400:
-                parts.append(block[:remaining] + "\n...[truncated]")
+        sep_len = 2 if parts else 0
+        if used + sep_len + len(block) > max_context_chars:
+            if not picked_chunks and not parts:
+                avail = max(0, max_context_chars - len(_TRUNC_MARKER))
+                parts.append(block[:avail] + (_TRUNC_MARKER if max_context_chars >= len(_TRUNC_MARKER) else ""))
+                picked_chunks.append(chunk)
+                picked_scores.append(score)
+                break
+            remaining = max_context_chars - used - sep_len - len(_TRUNC_MARKER)
+            if remaining >= 400:
+                parts.append(block[:remaining] + _TRUNC_MARKER)
                 picked_chunks.append(chunk)
                 picked_scores.append(score)
             break
         parts.append(block)
         picked_chunks.append(chunk)
         picked_scores.append(score)
-        used += len(block) + 2
+        used += sep_len + len(block)
     return picked_chunks, picked_scores, "\n\n".join(parts)
+
+
+def _format_packed_context(
+    chunks: list[FilingChunk],
+    scores: list[float],
+    max_context_chars: int,
+) -> tuple[list[FilingChunk], list[float], str]:
+    return pack_context_strict(chunks, scores, max_context_chars)
 
 
 def encode_corpus_cached(
@@ -59,13 +87,18 @@ def encode_corpus_cached(
     encoder: SentenceTransformer,
     model_name: str,
 ) -> np.ndarray:
-    """Compute (or load cached) normalized dense embeddings for the exact chunk sequence."""
+    """Compute (or load cached) normalized dense embeddings keyed by model name + chunk UID + text content."""
     use_cache = isinstance(encoder, SentenceTransformer) and len(chunks) >= 20
     cache_path = None
     if use_cache:
-        h = hashlib.sha256(
-            (model_name + "\n" + "\n".join(c.chunk_uid for c in chunks)).encode("utf-8")
-        ).hexdigest()[:16]
+        hasher = hashlib.sha256()
+        hasher.update((model_name + "\n").encode("utf-8"))
+        for c in chunks:
+            hasher.update(c.chunk_uid.encode("utf-8"))
+            hasher.update(b"\x00")
+            hasher.update(c.formatted_text()[:2000].encode("utf-8"))
+            hasher.update(b"\n")
+        h = hasher.hexdigest()[:16]
         cache_path = DATA_DIR / f"embeddings_{h}.npy"
         if cache_path.is_file():
             arr = np.load(cache_path)

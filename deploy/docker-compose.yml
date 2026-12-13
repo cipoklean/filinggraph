@@ -3,7 +3,7 @@
 # the bearer token is still required on every request.
 services:
   graph-node:
-    image: ghcr.io/hydra-db/hydradb:latest
+    image: ghcr.io/hydra-db/hydradb@sha256:6edb164cfe06015443bbc67003c68ee5e04e42b2d4f088779867ff1654b9bc0b # HydraDB v0.5.0
     container_name: filinggraph-hydradb
     restart: unless-stopped
     environment:

@@ -24,10 +24,11 @@ PALETTE = {
 }
 ARM_COLORS = {
     "filinggraph": "#1f2de6",
+    "matched_nograph": "#2b6cb0",
     "hybrid_rag": "#5a6480",
     "vector_rag": "#8a93a6",
 }
-ARM_COLOR_FALLBACKS = ["#1f2de6", "#5a6480", "#8a93a6", "#0b0c0e"]
+ARM_COLOR_FALLBACKS = ["#1f2de6", "#2b6cb0", "#5a6480", "#8a93a6", "#0b0c0e"]
 
 TOPOLOGIES = ["cross_company", "cross_year", "intra_doc"]
 
@@ -40,7 +41,7 @@ def _ci(ci: list[float] | None) -> str:
     return "n/a" if not ci else f"[{_pct(ci[0])}, {_pct(ci[1])}]"
 
 
-def render_markdown(payload: dict[str, Any]) -> str:
+def render_markdown(payload: dict[str, Any], ablation: dict[str, Any] | None = None) -> str:
     lines: list[str] = []
     lines.append("# FilingGraph Benchmark Report")
     lines.append("")
@@ -103,12 +104,46 @@ def render_markdown(payload: dict[str, Any]) -> str:
         lines.append("## Paired Comparison")
         lines.append("")
         for k, p in paired.items():
+            sb = p.get("strict_better", 0)
+            sw = p.get("strict_worse", 0)
+            st = p.get("strict_tied", 0)
             lines.append(
-                f"- **{k}**: better={p.get('better')} worse={p.get('worse')} tied={p.get('tied')} | "
-                f"strict acc diff={_pct(p.get('strict_accuracy_diff'))} CI={p.get('strict_accuracy_diff_ci95')} | "
-                f"score diff={_pct(p.get('mean_score_diff'))} CI={p.get('mean_score_diff_ci95')}"
+                f"- **{k}**: strict W/L/T = **{sb}/{sw}/{st}**, soft-score W/L/T = **{p.get('better')}/{p.get('worse')}/{p.get('tied')}** | "
+                f"strict acc diff = {_pct(p.get('strict_accuracy_diff'))} CI={p.get('strict_accuracy_diff_ci95')} | "
+                f"score diff = {_pct(p.get('mean_score_diff'))} CI={p.get('mean_score_diff_ci95')}"
             )
         lines.append("")
+
+    if ablation and ablation.get("summaries"):
+        lines.append("## Full 371-Question Deterministic Retrieval Ablation (All Official Real Estate Test Questions)")
+        lines.append("")
+        lines.append(
+            "Zero-LLM retrieval isolation holding dense embeddings, BM25, company/year metadata, focused sub-queries, "
+            "and balanced quotas 100% identical between `matched_nograph` (`graph_mode='none'`) and graph arms:"
+        )
+        lines.append("")
+        lines.append("| Arm | N | All-Hops Recall | 95% CI | Hop Recall | Cross-Company | Cross-Year | Intra-Doc | Max Ctx Chars |")
+        lines.append("|---|---|---|---|---|---|---|---|---|")
+        for arm, s in ablation["summaries"].items():
+            bt = s.get("by_topology") or {}
+            cc = bt.get("cross_company", {})
+            cy = bt.get("cross_year", {})
+            id_ = bt.get("intra_doc", {})
+            lines.append(
+                f"| `{arm}` | {s.get('n')} | {s.get('all_hops_hits')}/{s.get('n')} ({_pct(s.get('all_hops_recall'))}) | "
+                f"{_ci(s.get('all_hops_recall_ci95'))} | {_pct(s.get('hop_recall'))} | "
+                f"{_pct(cc.get('all_hops_recall'))} | {_pct(cy.get('all_hops_recall'))} | {_pct(id_.get('all_hops_recall'))} | "
+                f"{s.get('max_context_chars_observed', 0)} |"
+            )
+        lines.append("")
+        ab_paired = ablation.get("paired") or {}
+        if ab_paired:
+            for k, p in ab_paired.items():
+                lines.append(
+                    f"- **{k}** (N={p.get('n')}): wins={p.get('wins')} losses={p.get('losses')} ties={p.get('ties')} | "
+                    f"all-hops diff = {_pct(p.get('all_hops_recall_diff'))} CI={p.get('all_hops_recall_diff_ci95')}"
+                )
+            lines.append("")
     return "\n".join(lines) + "\n"
 
 
@@ -168,15 +203,19 @@ def render_chart(payload: dict[str, Any], out_path: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Render eval_results.json into markdown + PNG report")
     parser.add_argument("--in", dest="in_path", default=str(RESULTS_DIR / "eval_results.json"))
+    parser.add_argument("--ablation", dest="ablation_path", default="")
     parser.add_argument("--md", dest="md_path", default=str(RESULTS_DIR / "eval_report.md"))
     parser.add_argument("--chart", dest="chart_path", default=str(RESULTS_DIR / "benchmark_chart.png"))
     args = parser.parse_args()
 
     payload = json.loads(Path(args.in_path).read_text(encoding="utf-8"))
+    ablation = None
+    if args.ablation_path and Path(args.ablation_path).is_file():
+        ablation = json.loads(Path(args.ablation_path).read_text(encoding="utf-8"))
 
     md_path = Path(args.md_path)
     md_path.parent.mkdir(parents=True, exist_ok=True)
-    md_path.write_text(render_markdown(payload), encoding="utf-8")
+    md_path.write_text(render_markdown(payload, ablation=ablation), encoding="utf-8")
     print(f"wrote {md_path}")
 
     chart_path = Path(args.chart_path)

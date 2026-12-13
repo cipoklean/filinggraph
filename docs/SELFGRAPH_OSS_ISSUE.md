@@ -85,7 +85,7 @@ Verified against `main` at commit `4345e904` (2026-12-13) and installed `selfgra
 ### Proposed fix
 
 1. Fetch only induced edges among `missing` via `match_edges(..., from_in=missing, to_in=missing)` instead of calling unbounded `_neighbors(graph, ns, missing, as_of)`. Every edge between `dist - missing` and `missing` is already in `relations` from the traversal loop (since `_neighbors` loads both outgoing and incoming edges for every expanded node in `dist - missing`).
-2. Compute `hubs` only when needed (`strategy == "ppr"` and `skip_hubs=True`; `bfs`, `dfs`, `ppr(skip_hubs=False)`, and `check_answerable` at `retrieval.py:2701` never use `hubs`), using a bounded degree probe (`limit=HUB_DEGREE`) rather than paginating all outgoing edges of every frontier hub.
-3. Add regression guard tests in both Python and TypeScript suites asserting `match_edges` row count stays `O(|induced edges|)` rather than `O(hub_degree)` when `retrieve(..., depth=1, skip_hubs=True)` reaches a hub.
+2. Preserve `hubs` across `bfs`, `dfs`, and `ppr` (`retrieve()` at `retrieval.py:1913-1926` uses `hubs` for context hub annotations in `_assemble` and `RetrievalResult.hubs`, while `check_answerable()` at `retrieval.py:2701` discards `hubs`), using a bounded degree probe (`limit=HUB_DEGREE`) on `missing` rather than paginating all outgoing edges of every frontier hub.
+3. Add regression guard tests in both Python and TypeScript suites asserting `match_edges` row count stays `O(|induced edges| + |missing| * HUB_DEGREE)` rather than `O(hub_degree)` while preserving exact `RetrievalResult.hubs` and hub context annotations across `bfs`, `dfs`, and `ppr`.
 
 Happy to open the PR for both SDKs once `/approved`.

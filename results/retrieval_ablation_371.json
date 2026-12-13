@@ -1,0 +1,170 @@
+{
+  "generated_at": "2026-12-13T19:37:31.049105+00:00",
+  "benchmark": "domyn/FinMultiHopQA (ALL 371 official Real Estate test questions — deterministic retrieval ablation)",
+  "corpus_chunks": 410,
+  "evaluated_questions": 371,
+  "embed_model": "sentence-transformers/all-MiniLM-L6-v2",
+  "top_k_chunks": 6,
+  "max_context_chars": 30000,
+  "summaries": {
+    "vector_rag": {
+      "n": 371,
+      "all_hops_hits": 55,
+      "all_hops_recall": 0.1482,
+      "all_hops_recall_ci95": [
+        0.1132,
+        0.186
+      ],
+      "hop_recall": 0.3509,
+      "max_context_chars_observed": 30000,
+      "by_topology": {
+        "cross_company": {
+          "n": 48,
+          "all_hops_hits": 1,
+          "all_hops_recall": 0.0208,
+          "hop_recall": 0.2951
+        },
+        "cross_year": {
+          "n": 186,
+          "all_hops_hits": 29,
+          "all_hops_recall": 0.1559,
+          "hop_recall": 0.3342
+        },
+        "intra_doc": {
+          "n": 137,
+          "all_hops_hits": 25,
+          "all_hops_recall": 0.1825,
+          "hop_recall": 0.3929
+        }
+      }
+    },
+    "hybrid_rag": {
+      "n": 371,
+      "all_hops_hits": 74,
+      "all_hops_recall": 0.1995,
+      "all_hops_recall_ci95": [
+        0.1563,
+        0.2426
+      ],
+      "hop_recall": 0.4618,
+      "max_context_chars_observed": 30000,
+      "by_topology": {
+        "cross_company": {
+          "n": 48,
+          "all_hops_hits": 3,
+          "all_hops_recall": 0.0625,
+          "hop_recall": 0.4167
+        },
+        "cross_year": {
+          "n": 186,
+          "all_hops_hits": 39,
+          "all_hops_recall": 0.2097,
+          "hop_recall": 0.448
+        },
+        "intra_doc": {
+          "n": 137,
+          "all_hops_hits": 32,
+          "all_hops_recall": 0.2336,
+          "hop_recall": 0.4964
+        }
+      }
+    },
+    "matched_nograph": {
+      "n": 371,
+      "all_hops_hits": 143,
+      "all_hops_recall": 0.3854,
+      "all_hops_recall_ci95": [
+        0.3369,
+        0.4313
+      ],
+      "hop_recall": 0.6779,
+      "max_context_chars_observed": 30000,
+      "by_topology": {
+        "cross_company": {
+          "n": 48,
+          "all_hops_hits": 12,
+          "all_hops_recall": 0.25,
+          "hop_recall": 0.6111
+        },
+        "cross_year": {
+          "n": 186,
+          "all_hops_hits": 85,
+          "all_hops_recall": 0.457,
+          "hop_recall": 0.7195
+        },
+        "intra_doc": {
+          "n": 137,
+          "all_hops_hits": 46,
+          "all_hops_recall": 0.3358,
+          "hop_recall": 0.6448
+        }
+      }
+    },
+    "filinggraph_evidence": {
+      "n": 371,
+      "all_hops_hits": 155,
+      "all_hops_recall": 0.4178,
+      "all_hops_recall_ci95": [
+        0.3666,
+        0.4663
+      ],
+      "hop_recall": 0.6837,
+      "max_context_chars_observed": 30000,
+      "by_topology": {
+        "cross_company": {
+          "n": 48,
+          "all_hops_hits": 12,
+          "all_hops_recall": 0.25,
+          "hop_recall": 0.5556
+        },
+        "cross_year": {
+          "n": 186,
+          "all_hops_hits": 84,
+          "all_hops_recall": 0.4516,
+          "hop_recall": 0.7222
+        },
+        "intra_doc": {
+          "n": 137,
+          "all_hops_hits": 59,
+          "all_hops_recall": 0.4307,
+          "hop_recall": 0.6764
+        }
+      }
+    }
+  },
+  "paired": {
+    "filinggraph_evidence_vs_vector_rag": {
+      "n": 371,
+      "wins": 116,
+      "losses": 16,
+      "ties": 239,
+      "all_hops_recall_diff": 0.2695,
+      "all_hops_recall_diff_ci95": [
+        0.2156,
+        0.3181
+      ]
+    },
+    "filinggraph_evidence_vs_hybrid_rag": {
+      "n": 371,
+      "wins": 94,
+      "losses": 13,
+      "ties": 264,
+      "all_hops_recall_diff": 0.2183,
+      "all_hops_recall_diff_ci95": [
+        0.1698,
+        0.2695
+      ]
+    },
+    "filinggraph_evidence_vs_matched_nograph": {
+      "n": 371,
+      "wins": 23,
+      "losses": 11,
+      "ties": 337,
+      "all_hops_recall_diff": 0.0323,
+      "all_hops_recall_diff_ci95": [
+        0.0027,
+        0.0647
+      ]
+    }
+  }
+}

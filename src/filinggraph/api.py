@@ -211,7 +211,29 @@ async def query(req: QueryRequest) -> dict[str, Any]:
         as_of=req.as_of,
         run_answerability=True,
     )
-    llm_res = await qa_llm.answer_question(req.question, ret.context)
+
+    abstained = False
+    if not ret.chunks or ret.answerability.get("verdict") == "unanswerable":
+        abstained = True
+        missing = ret.answerability.get("missing") or []
+        reason_detail = (
+            f" Missing grounded graph anchors: {', '.join(missing[:4])}."
+            if missing
+            else " No grounded SEC 10-K excerpts or HydraDB graph evidence backed this query."
+        )
+        as_of_note = f" (as_of={req.as_of})" if req.as_of else ""
+        answer_text = f"Insufficient verified SEC 10-K evidence to answer this question{as_of_note}.{reason_detail}"
+        cost_usd = 0.0
+        prompt_tokens = 0
+        completion_tokens = 0
+        cost_source = "abstained"
+    else:
+        llm_res = await qa_llm.answer_question(req.question, ret.context)
+        answer_text = llm_res.content
+        cost_usd = llm_res.cost_usd
+        prompt_tokens = llm_res.prompt_tokens
+        completion_tokens = llm_res.completion_tokens
+        cost_source = llm_res.cost_source
     latency_s = time.perf_counter() - t0
 
     vector_comparison: dict[str, Any] | None = None
@@ -227,6 +249,7 @@ async def query(req: QueryRequest) -> dict[str, Any]:
             ],
             "retrieval_s": vret.retrieval_s,
             "cost_usd": vres.cost_usd,
+            "cost_source": vres.cost_source,
             "prompt_tokens": vres.prompt_tokens,
             "completion_tokens": vres.completion_tokens,
         }
@@ -234,18 +257,23 @@ async def query(req: QueryRequest) -> dict[str, Any]:
     return {
         "question": req.question,
         "as_of": req.as_of,
-        "answer": llm_res.content,
+        "answer": answer_text,
+        "abstained": abstained,
         "answerability": ret.answerability,
+        "degraded": ret.degraded,
+        "graph_errors": ret.graph_errors,
         "latency_s": round(latency_s, 3),
         "retrieval_s": round(ret.retrieval_s, 3),
-        "cost_usd": llm_res.cost_usd,
-        "prompt_tokens": llm_res.prompt_tokens,
-        "completion_tokens": llm_res.completion_tokens,
+        "cost_usd": cost_usd,
+        "cost_source": cost_source,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
         "sources": [
             _source_payload(c, i + 1, sc)
             for i, (c, sc) in enumerate(zip(ret.chunks, ret.chunk_scores or [None] * len(ret.chunks)))
         ],
         "graph_edges": [_edge_payload(e) for e in ret.graph_edges],
+        "supplied_graph_edges": [_edge_payload(e) for e in ret.supplied_graph_edges],
         "connecting_paths": [[_edge_payload(e) for e in p] for p in ret.connecting_paths],
         "superseded_edges": [_edge_payload(e) for e in ret.superseded_edges],
         "seed_entities": ret.seed_entities,
@@ -271,7 +299,7 @@ async def chunk_detail(chunk_uid: str) -> dict[str, Any]:
 
 
 @app.get("/api/timeline")
-async def timeline(entity: str) -> dict[str, Any]:
+async def timeline(entity: str, as_of: str | None = None) -> dict[str, Any]:
     graph = app.state.graph
 
     # Resolve entity name/ticker -> canonical entity id via the retriever's catalog
@@ -291,69 +319,97 @@ async def timeline(entity: str) -> dict[str, Any]:
     if ent_id is None:
         raise HTTPException(status_code=404, detail=f"entity {entity!r} not found in graph catalog")
 
-    nb = await graph.neighbors(ent_id, depth=2, direction="both", limit=120)
-    name_of: dict[str, str] = {ent_id: entity}
+    # Collect entity + 1-hop related instruments/metrics so company-level queries surface instrument-level supersessions
+    nb = await graph.neighbors(ent_id, depth=1, direction="both", limit=120, as_of=as_of)
+    from_ids: list[str] = [ent_id]
     for item in nb.neighbors:
-        name_of[item.entity.id] = item.entity.name
+        if item.entity.id not in from_ids:
+            from_ids.append(item.entity.id)
+        if len(from_ids) >= 80:
+            break
 
+    # Query HydraDB store.match_edges(..., current_only=False) grouped by (from_entity, relation_type)
+    # so BOTH changed-target supersessions (e.g. maturity 2026 -> 2029) AND same-target revisions surface!
+    chains = await retriever.get_temporal_history(from_ids, rel_types=TEMPORAL_REL_TYPES, as_of=as_of)
     timeline_entries: list[dict[str, Any]] = []
-    seen_rids: set[str] = set()
-    for rel in nb.relations:
-        if rel.type not in TEMPORAL_REL_TYPES or rel.id in seen_rids:
-            continue
-        seen_rids.add(rel.id)
-        try:
-            versions = await graph.relations.versions(rel.id)
-        except Exception:
-            versions = [rel]
-        fallback_uids = list(retriever._evidence_by_target.get(rel.id, []))
+    for ch in chains:
         ver_payloads = []
-        for v in versions:
-            vp = _rel_version_payload(v)
-            if not vp["source_uids"] and fallback_uids:
-                vp["source_uids"] = fallback_uids
-            ver_payloads.append(vp)
+        for idx_v, edge in enumerate(ch["versions"], start=1):
+            ver_payloads.append(
+                {
+                    "revision": idx_v,
+                    "relation_id": edge.relation_id,
+                    "to_id": edge.to_id,
+                    "to_name": edge.to_name,
+                    "event_time": edge.event_time,
+                    "is_current": edge.is_current,
+                    "invalidated_at": edge.invalidated_at,
+                    "invalidated_by": edge.invalidated_by,
+                    "properties": edge.properties,
+                    "source_uids": edge.source_uids,
+                }
+            )
         timeline_entries.append(
             {
-                "relation_id": rel.id,
-                "relation_type": rel.type,
-                "from_name": name_of.get(rel.from_entity, rel.from_entity),
-                "to_name": name_of.get(rel.to_entity, rel.to_entity),
-                "has_supersession": len(ver_payloads) > 1 or any(not vp["is_current"] for vp in ver_payloads),
+                "relation_id": ver_payloads[-1]["relation_id"] if ver_payloads else None,
+                "relation_type": ch["relation_type"],
+                "from_id": ch["from_id"],
+                "from_name": ch["from_name"],
+                "to_name": ch["current_to_name"],
+                "has_supersession": ch["has_superseded"],
+                "changed_target": ch["changed_target"],
                 "versions": ver_payloads,
             }
         )
-    timeline_entries.sort(key=lambda e: (not e["has_supersession"], -len(e["versions"]), e["from_name"]))
-    return {"entity": ent_id, "timeline": timeline_entries[:25]}
+    return {
+        "entity": ent_id,
+        "as_of": as_of,
+        "changed_target_chains": sum(1 for e in timeline_entries if e["changed_target"]),
+        "superseded_chains": sum(1 for e in timeline_entries if e["has_supersession"]),
+        "timeline": timeline_entries[:30],
+    }
 
 
 @app.get("/api/benchmark")
 async def benchmark() -> dict[str, Any]:
     path = RESULTS_DIR / "eval_results.json"
     if not path.is_file():
-        path = RESULTS_DIR / "baseline_60.json"
-    if not path.is_file():
-        raise HTTPException(status_code=404, detail="no eval results found")
+        raise HTTPException(status_code=404, detail="no eval_results.json found; run `make eval`")
 
     payload = json.loads(path.read_text(encoding="utf-8"))
     runs: dict[str, list[dict[str, Any]]] = payload.get("runs", {})
 
     paired_examples: list[dict[str, Any]] = []
     vec = {r["question_id"]: r for r in runs.get("vector_rag", [])}
+    hyb = {r["question_id"]: r for r in runs.get("hybrid_rag", [])}
+    mng = {r["question_id"]: r for r in runs.get("matched_nograph", [])}
     fg = {r["question_id"]: r for r in runs.get("filinggraph", [])}
 
     def _score(v: str) -> float:
         return {"correct": 1.0, "partial": 0.5}.get(v, 0.0)
 
     if fg:
-        qids = [qid for qid, v in vec.items() if v["verdict"] in ("wrong", "unscored") or _score(v["verdict"]) < _score(fg.get(qid, {}).get("verdict", "correct"))]
+        qids = [
+            qid
+            for qid, v in vec.items()
+            if _score(fg.get(qid, {}).get("verdict", "wrong")) > _score(v["verdict"])
+            or v["verdict"] in ("wrong", "unscored")
+        ]
     else:
         qids = [qid for qid in vec if vec[qid]["verdict"] in ("wrong", "unscored", "partial")]
-    for qid in qids[:10]:
+    for qid in qids[:12]:
         entry: dict[str, Any] = {"question_id": qid, "vector_rag": vec.get(qid)}
+        if qid in hyb:
+            entry["hybrid_rag"] = hyb[qid]
+        if qid in mng:
+            entry["matched_nograph"] = mng[qid]
         if qid in fg:
             entry["filinggraph"] = fg[qid]
         paired_examples.append(entry)
+
+    ablation_path = RESULTS_DIR / "retrieval_ablation_371.json"
+    if ablation_path.is_file():
+        payload["retrieval_ablation_371"] = json.loads(ablation_path.read_text(encoding="utf-8"))
 
     payload["paired_examples"] = paired_examples
     payload["_source_file"] = str(path)

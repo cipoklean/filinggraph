@@ -220,6 +220,58 @@ def select_stratified_questions(
     return selected
 
 
+def validate_dataset_files(
+    corpus_path: Path = CORPUS_PATH,
+    questions_path: Path = QUESTIONS_PATH,
+) -> tuple[list[FilingChunk], list[BenchmarkQuestion]]:
+    """Validate committed JSONL dataset files without requiring the untracked raw parquet."""
+    if not corpus_path.is_file() or not questions_path.is_file():
+        raise FileNotFoundError(
+            f"Missing dataset files ({corpus_path}, {questions_path}). "
+            "Run `make dataset-download` to fetch domyn/FinMultiHopQA and rebuild them."
+        )
+    chunks = load_corpus(corpus_path)
+    questions = load_questions(questions_path)
+    if not chunks or not questions:
+        raise ValueError(f"Empty dataset files: corpus={len(chunks)}, questions={len(questions)}")
+    uid_set = {c.chunk_uid for c in chunks}
+    if len(uid_set) != len(chunks):
+        raise ValueError("Duplicate chunk_uid entries found in corpus.jsonl")
+    missing_refs = [
+        uid
+        for q in questions
+        for uid in q.gold_chunk_uids
+        if uid not in uid_set
+    ]
+    if missing_refs:
+        raise ValueError(f"questions.jsonl references {len(missing_refs)} unknown chunk_uids (e.g. {missing_refs[0]!r})")
+    return chunks, questions
+
+
+def download_finmultihopqa_parquet(out_path: Path = PARQUET_PATH) -> Path:
+    """Download the official domyn/FinMultiHopQA test split parquet from HuggingFace."""
+    from datasets import load_dataset
+
+    ds = load_dataset("domyn/FinMultiHopQA", split="test")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    ds.to_parquet(str(out_path))
+    return out_path
+
+
 if __name__ == "__main__":
-    chunks, qs = build_sector_dataset()
-    print(f"Built zero-leakage dataset: {len(chunks)} unique SEC 10-K chunks, {len(qs)} official test questions.")
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Validate or rebuild FilingGraph SEC 10-K dataset")
+    parser.add_argument("--download", action="store_true", help="Download official domyn/FinMultiHopQA test parquet from HuggingFace")
+    parser.add_argument("--rebuild", action="store_true", help="Rebuild corpus.jsonl and questions.jsonl from local parquet")
+    args = parser.parse_args()
+
+    if args.download:
+        path = download_finmultihopqa_parquet()
+        print(f"Downloaded official FinMultiHopQA test split to {path}")
+    if args.rebuild or args.download:
+        chunks, qs = build_sector_dataset()
+        print(f"Rebuilt zero-leakage dataset: {len(chunks)} unique SEC 10-K chunks, {len(qs)} official test questions.")
+    else:
+        chunks, qs = validate_dataset_files()
+        print(f"Validated dataset JSONL: {len(chunks)} unique SEC 10-K chunks, {len(qs)} official test questions.")

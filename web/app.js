@@ -44,22 +44,50 @@
   const dTimeline = document.getElementById("d-timeline");
 
   function esc(s) {
-    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   }
 
-  function edgeRow(e) {
+  let querySeq = 0;
+
+  function edgePills(e, uidToRank) {
+    return (e.source_uids || [])
+      .filter((u) => uidToRank[u] != null)
+      .map((u) => `<a class="src-pill" href="#src-${uidToRank[u]}" title="${esc(u)}">${uidToRank[u]}</a>`)
+      .join("");
+  }
+
+  function edgeRow(e, uidToRank) {
     const chip = e.is_current === false || e.invalidated_at
       ? '<span class="chip chip--sup">SUPERSEDED</span>'
       : '<span class="chip chip--cur">CURRENT</span>';
     const when = e.event_time ? `<span class="rel">· ${esc(e.event_time)}</span>` : "";
     return `<div class="path-row"><b>${esc(e.from_name || e.from_id)}</b>` +
       ` → <span class="rel rel-pill">${esc(e.relation_type)}</span> → ` +
-      `<b>${esc(e.to_name || e.to_id)}</b>${when}${chip}</div>`;
+      `<b>${esc(e.to_name || e.to_id)}</b>${when}${edgePills(e, uidToRank)}${chip}</div>`;
+  }
+
+  function chainRow(chain, uidToRank) {
+    const segs = (chain || []).map((e) =>
+      `<b>${esc(e.from_name || e.from_id)}</b> → <span class="rel rel-pill">${esc(e.relation_type)}</span> → <b>${esc(e.to_name || e.to_id)}</b>` +
+      edgePills(e, uidToRank));
+    return `<div class="path-row"><span class="rel">Multi-hop path:</span> ${segs.join(' <span class="rel">·</span> ')}</div>`;
+  }
+
+  function fyRow(e, old, uidToRank) {
+    const right = old ? `invalidated ${esc(e.invalidated_at || "earlier")}` : esc(e.event_time || "");
+    return `<div class="fy-row${old ? " fy-row--old" : ""}"><span><b>${esc(e.from_name || e.from_id)}</b> → ` +
+      `<span class="rel-pill">${esc(e.relation_type)}</span> → ${esc(e.to_name || e.to_id)}</span>` +
+      `<span>${right}${edgePills(e, uidToRank)}</span></div>`;
   }
 
   async function runQuery(question, asOf) {
+    const mySeq = ++querySeq;
     dQ.textContent = question;
     dAnswer.innerHTML = '<span style="color:var(--p-muted)">Running retrieval…</span>';
+    dPaths.innerHTML = '<div class="path-row"><span class="rel">Walking graph…</span></div>';
+    dTimeline.innerHTML = '<div class="fy-row"><span class="rel">Checking temporal versions…</span></div>';
+    const parent = document.getElementById("dossier-body");
     try {
       const body = { question, compare_vector: false };
       if (asOf) body.as_of = asOf;
@@ -68,35 +96,47 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
+      if (mySeq !== querySeq) return;
+
+      const uidToRank = {};
+      (res.sources || []).forEach((s) => { uidToRank[s.chunk_uid] = s.rank; });
 
       const pills = (res.sources || [])
         .map((s) => `<a class="src-pill" href="#src-${s.rank}" title="${esc(s.chunk_uid)}">${s.rank}</a>`)
         .join("");
-      dAnswer.innerHTML = esc(res.answer) + (pills ? " " + pills : "");
+      let answerHtml = esc(res.answer) + (pills ? " " + pills : "");
+      if (res.abstained === true) {
+        answerHtml += ' <span class="rel-pill" style="color:var(--p-muted);background:color-mix(in srgb,var(--p-muted) 12%,transparent)">Abstained · insufficient verified evidence</span>';
+      }
+      dAnswer.innerHTML = answerHtml;
 
+      let pathsHtml = "";
+      (res.connecting_paths || []).forEach((chain) => { pathsHtml += chainRow(chain, uidToRank); });
       const edges = [...(res.graph_edges || []), ...(res.superseded_edges || [])];
-      dPaths.innerHTML = edges.length
-        ? edges.map(edgeRow).join("")
-        : '<div class="path-row"><span class="rel">No graph paths for this question.</span></div>';
+      const seen = new Set();
+      const dedup = edges.filter((e) => {
+        const k = (e.relation_id || "") + "|" + (e.from_name || e.from_id) + "|" + e.relation_type + "|" + (e.to_name || e.to_id) + "|" + (e.event_time || "");
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      });
+      pathsHtml += dedup.map((e) => edgeRow(e, uidToRank)).join("");
+      if (res.degraded === true) {
+        const errs = (res.graph_errors || []).map(esc).join(" · ") || "graph retrieval degraded";
+        pathsHtml += `<div class="path-row"><span class="rel" style="color:var(--p-muted)">Graph degraded: ${errs}</span></div>`;
+      }
+      dPaths.innerHTML = pathsHtml ||
+        '<div class="path-row"><span class="rel">No graph paths for this question.</span></div>';
 
-      // timeline: superseded + current versions from superseded edges' relations
       const rows = [];
-      for (const e of res.superseded_edges || []) {
-        rows.push(
-          `<div class="fy-row fy-row--old"><span><b>${esc(e.from_name || e.from_id)}</b> → <span class="rel-pill">${esc(e.relation_type)}</span> → ${esc(e.to_name || e.to_id)}</span><span>invalidated ${esc(e.invalidated_at || "earlier")}</span></div>`
-        );
-      }
+      for (const e of res.superseded_edges || []) rows.push(fyRow(e, true, uidToRank));
       for (const e of res.graph_edges || []) {
-        if (e.event_time) {
-          rows.push(
-            `<div class="fy-row"><span><b>${esc(e.from_name || e.from_id)}</b> → <span class="rel-pill">${esc(e.relation_type)}</span> → ${esc(e.to_name || e.to_id)}</span><span>${esc(e.event_time)}</span></div>`
-          );
-        }
+        if (e.event_time) rows.push(fyRow(e, false, uidToRank));
       }
-      if (rows.length) dTimeline.innerHTML = rows.join("");
+      dTimeline.innerHTML = rows.length
+        ? rows.join("")
+        : '<div class="fy-row"><span class="rel" style="color:var(--p-muted)">No superseded relations detected for this query.</span></div>';
 
-      // excerpt panels
-      const parent = document.getElementById("dossier-body");
       parent.querySelectorAll(".excerpt").forEach((n) => n.remove());
       (res.sources || []).slice(0, 6).forEach((s) => {
         const det = document.createElement("details");
@@ -110,7 +150,11 @@
         parent.appendChild(det);
       });
     } catch (err) {
+      if (mySeq !== querySeq) return;
       dAnswer.innerHTML = `<span style="color:var(--p-muted)">API offline — start the backend with <code>make serve</code> (static dossier shown above). ${esc(err.message)}</span>`;
+      dPaths.innerHTML = '<div class="path-row"><span class="rel">No graph paths — query did not run.</span></div>';
+      dTimeline.innerHTML = '<div class="fy-row"><span class="rel" style="color:var(--p-muted)">No superseded relations detected for this query.</span></div>';
+      parent.querySelectorAll(".excerpt").forEach((n) => n.remove());
     }
   }
 
@@ -140,44 +184,60 @@
   const STATIC_PAIRS = [
     {
       vector_rag: {
-        question: "What is the combined total NRSF (in thousands) of data centers in Denver, CO, operated by AMT, and the total GLA of Cherry Creek Shopping Center in Denver, CO, in which SPG holds a 44.0% ownership interest?",
-        answer: "The AMT data center NRSF for Denver, CO is 38 thousand square feet (2 data centers). However, the provided context does not contain any figure for the total GLA of Cherry Creek Shopping Center in Denver, CO, nor any reference to SPG's 44.0% ownership interest in that property. That figure is missing from the context, so the combined total cannot be calculated.",
+        question_id: "qualitative_3hop_cross_company_type1-00059",
+        topology: "cross_company",
+        question: "How does AMT's use of subsidiary equity interests as collateral for the $525.0 million Series 2015-2 Notes compare with SPG's strategy of monetizing equity interests through disposals, particularly in light of SPG's $18.8 million gain from such transactions?",
+        answer: "The provided context does not contain the $525.0 million Series 2015-2 Notes figure, nor does it describe AMT pledging subsidiary equity interests as collateral for those notes. … The specific $18.8 million gain referenced in the question does not appear in the provided context, so that figure cannot be verified here.",
         verdict: "wrong",
-        gold_chunk_uids: ["AMT_10k_2024.pdf::page_32::chunk_4", "SPG_10k_2024.pdf::page_41::chunk_2"],
-        retrieved_label: "AMT page 32 plus 5 distractors, SPG page 41 missed",
+        gold_chunk_uids: ["AMT_10k_2022.pdf::page_117::chunk_1", "SPG_10k_2022.pdf::page_63::chunk_1"],
+        retrieved_label: "6 chunks retrieved, both gold filings missed",
       },
       filinggraph: {
-        answer: "The combined total is 1,282 thousand square feet: AMT operates 2 Denver data centers totaling 38 thousand NRSF, and SPG's Cherry Creek Shopping Center in Denver contributes 1,244,146 GLA at a 44.0% ownership interest. 38 + 1,244 = 1,282 thousand.",
+        answer: "AMT's Series 2015-2 Notes ($525.0 million) are secured by mortgages on the 2015 Secured Sites and a security interest in substantially all personal property of the GTP Entities — including GTP Acquisition Partners' equity interests in its subsidiaries. SPG instead monetizes equity interests through disposals and exchanges: in 2021 it recorded a $18.8 million gain on the sale of equity interests.",
         verdict: "correct",
-        edges_label: "paths: AMT → HAS_SEGMENT → Data Centers → OPERATES_IN → Denver · SPG → DISCLOSES → Cherry Creek GLA · both gold chunks cited",
+        connecting_paths: [[
+          { from_name: "Series 2015-2 Notes", relation_type: "SUBJECT_TO", to_name: "Financial Covenants" },
+          { from_name: "SPG", relation_type: "SUBJECT_TO", to_name: "Financial Covenants" },
+          { from_name: "SPG", relation_type: "REPORTS_METRIC", to_name: "Disposals and Deconsolidations" },
+        ]],
       },
     },
     {
       vector_rag: {
-        question: "How did the net book value of AMT's acquired licenses and other intangibles change from 2022 to 2024, and what does this indicate about the company's investment or amortization activity in this category over the period?",
-        answer: "The provided context does not contain the net book value of American Tower Corporation's acquired licenses and other intangible assets for 2022 or 2024, so the change in this balance cannot be quantified from the available excerpts.",
+        question_id: "quantitative_2hop_cross_year-00111",
+        topology: "cross_year",
+        question: "How did the net value of SPG's acquired above market lease intangibles evolve from 2022 to 2023, and what does this indicate about the company's lease portfolio during that period?",
+        answer: "The provided context does not contain the 2023 figures for acquired above market lease intangibles, so the 2022-to-2023 evolution of that specific line item cannot be determined. … A definitive conclusion about above market lease intangibles in 2023 requires the missing 2023 disclosure.",
         verdict: "wrong",
-        gold_chunk_uids: ["AMT_10k_2022.pdf::page_103::chunk_2", "AMT_10k_2024.pdf::page_106::chunk_4"],
-        retrieved_label: "both gold filings missed, answer refused",
+        gold_chunk_uids: ["SPG_10k_2022.pdf::page_107::chunk_8", "SPG_10k_2023.pdf::page_103::chunk_4"],
+        retrieved_label: "FY2022 gold chunk recalled, FY2023 gold chunk missed",
       },
       filinggraph: {
-        answer: "Net book value declined from $1,758.7M (FY2022, accumulated amortization $49.2M) to $1,119.0M (FY2023) to $926.4M (FY2024, accumulated amortization $480.4M) — roughly a 47% decline as amortization outpaced additions.",
+        answer: "SPG's acquired above market lease intangibles, net, declined from $10,696 thousand at year-end 2022 to $5,629 thousand at year-end 2023 — about 47% — as amortization outpaced new acquisitions, consistent with an aging lease portfolio.",
         verdict: "correct",
-        edges_label: "paths: AMT → DISCLOSES → Acquired Licenses and Other Intangibles · net_book_value $926.4M FY2024 · both gold chunks cited",
+        connecting_paths: [[
+          { from_name: "SPG", relation_type: "REPORTS_METRIC", to_name: "Acquired Above Market Lease Intangibles" },
+          { from_name: "Accumulated Amortization", relation_type: "IMPACTS", to_name: "Acquired Above Market Lease Intangibles" },
+        ]],
       },
     },
     {
       vector_rag: {
-        question: "How did AMT's 'Other miscellaneous current assets' evolve from 2022 ($80.6M) to 2023 ($347.6M), and then to 2024 ($126.0M), and what does this volatility suggest about the company's short-term asset composition and financial strategy?",
-        answer: "The provided 10-K context does not contain the 'Other miscellaneous current assets' line items or the specific balances cited ($80.6M in 2022, $347.6M in 2023, $126.0M in 2024), so I cannot verify or explain the year-over-year movements from these excerpts.",
+        question_id: "quantitative_2hop_intra_doc-00572",
+        topology: "intra_doc",
+        question: "What is the total amount of perpetual land easement payments reported by AMT in the cash flows from financing activities for both periods mentioned in the provided excerpts, and how does this impact the company's deferred financing costs?",
+        answer: "The provided 10-K context does not contain any figure for perpetual land easement payments reported by AMT in cash flows from financing activities, nor any disclosure of how such payments would impact the company's deferred financing costs. … The specific figures and the deferred financing cost impact are therefore missing from the provided context and cannot be quantified.",
         verdict: "wrong",
-        gold_chunk_uids: ["AMT_10k_2022.pdf::page_98::chunk_2", "AMT_10k_2023.pdf::page_98::chunk_2", "AMT_10k_2024.pdf::page_101::chunk_2"],
-        retrieved_label: "0 of 3 gold footnotes recalled, answer refused",
+        gold_chunk_uids: ["AMT_10k_2024.pdf::page_136::chunk_5", "AMT_10k_2024.pdf::page_136::chunk_3"],
+        retrieved_label: "both gold page_136 chunks missed",
       },
       filinggraph: {
-        answer: "Other miscellaneous current assets were $80.6M (FY2022), spiked to $347.6M (FY2023, ~200% increase), then fell to $126.0M (FY2024) — all three fiscal-year gold footnotes recalled.",
+        answer: "Perpetual land easement payments, reported inside 'Deferred financing costs and other financing activities': $32.7 million in FY2024 plus $38.7 million in FY2023 — $71.4 million total; the $38.7 million was roughly 27% of that combined FY2023 line ($144.5 million).",
         verdict: "correct",
-        edges_label: "paths: AMT → REPORTS_METRIC → Other Current Assets · $126.0M FY2024 vs $140.4M prior · 3 of 3 gold chunks cited",
+        connecting_paths: [[
+          { from_name: "AMT", relation_type: "DISCLOSES", to_name: "Cash Flows from Financing" },
+          { from_name: "AMT", relation_type: "REPORTS_METRIC", to_name: "Perpetual Land Easement" },
+        ]],
       },
     },
   ];
@@ -200,7 +260,12 @@
       document.getElementById("pf-q").textContent = p.filinggraph.answer || "";
       document.getElementById("pf-verdict").textContent = p.filinggraph.verdict;
       document.getElementById("pf-verdict").className = vc(p.filinggraph.verdict);
+      const chains = (p.filinggraph.connecting_paths || [])
+        .map((chain) => (chain || [])
+          .map((e) => `${e.from_name || "?"} → ${e.relation_type || "?"} → ${e.to_name || "?"}`)
+          .join(" · "));
       const edges = p.filinggraph.edges_label ||
+        chains.join(" · ") ||
         (p.filinggraph.graph_edges || []).slice(0, 4)
           .map((e) => `${e.from_name || "?"} → ${e.relation_type || "?"} → ${e.to_name || "?"}`).join(" · ");
       document.getElementById("pf-hops").textContent = edges || "graph paths recorded in eval_results.json";
@@ -225,16 +290,16 @@
         const el = document.querySelector(`[data-bench="${key}"]`);
         if (el && val != null) el.textContent = val;
       };
-      if (sums.filinggraph) {
-        put("filinggraph.strict_accuracy", pct(sums.filinggraph.strict_accuracy));
-        put("filinggraph.mean_score", pct(sums.filinggraph.mean_score));
-        put("filinggraph.all_hops_recall", pct(sums.filinggraph.all_hops_recall));
-        const bt = sums.filinggraph.by_topology || {};
-        put("filinggraph.cc_strict", pct(bt.cross_company && bt.cross_company.strict_accuracy));
-        put("filinggraph.cy_strict", pct(bt.cross_year && bt.cross_year.strict_accuracy));
-        const bh = sums.filinggraph.by_hops || {};
-        put("filinggraph.hop3_strict", pct(bh["3_hop"] && bh["3_hop"].strict_accuracy));
-        put("filinggraph.mean_cost_usd", "$" + (sums.filinggraph.mean_cost_usd || 0).toFixed(5));
+      for (const arm of ["vector_rag", "hybrid_rag", "matched_nograph", "filinggraph"]) {
+        const s = sums[arm];
+        if (!s) continue;
+        put(arm + ".strict_accuracy", pct(s.strict_accuracy));
+        put(arm + ".mean_score", pct(s.mean_score));
+        put(arm + ".all_hops_recall", pct(s.all_hops_recall));
+        const bt = s.by_topology || {};
+        put(arm + ".cc_strict", pct(bt.cross_company && bt.cross_company.strict_accuracy));
+        put(arm + ".cy_strict", pct(bt.cross_year && bt.cross_year.strict_accuracy));
+        put(arm + ".mean_cost_usd", "$" + (s.mean_cost_usd || 0).toFixed(5));
       }
       const paired = data.paired || {};
       const pv = paired.filinggraph_vs_vector_rag;

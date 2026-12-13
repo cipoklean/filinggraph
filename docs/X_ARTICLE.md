@@ -1,84 +1,103 @@
-# Vector RAG missed 95% of cross-year and cross-company SEC 10-K questions. Here is what fixed it.
+# Vector RAG missed 95% of cross-company and 90% of cross-year SEC 10-K questions — so we built a versioned graph AND a matched no-graph control to prove what the graph actually does.
 
-Every AI finance demo looks impressive on a single-page retrieval query: *"What was revenue in 2024?"*
+Every AI finance demo looks sharp on a single-page query: *"What was revenue in 2024?"*
 
-Ask a real diligence question — how a credit facility's maturity shifted between the FY2022 and FY2023 10-Ks, or how one REIT's 90% distribution requirement compares to a peer's leverage — and flat chunk retrieval falls apart.
+Ask a real credit-diligence question — how a credit facility's maturity shifted between the FY2022 and FY2023 10-Ks, or how one REIT's Series 2015-2 Notes collateral compares to a peer's equity-disposal strategy — and flat vector search quietly drops half the answer.
 
-For the HydraDB **Prove It** hackathon, I built **FilingGraph** on **HydraDB** + **SelfGraph**, evaluated it honestly on the official test split of **domyn/FinMultiHopQA** (real SEC Form 10-K filings, FY2022–FY2024), and forced every arm to compete on the exact same text, same embedder, same top-k budget, and same QA LLM.
+For the HydraDB **Prove It** hackathon, I built **FilingGraph** on **HydraDB v0.5.0** + **SelfGraph** and evaluated it on the official test split of **domyn/FinMultiHopQA** (real SEC Form 10-K filings, FY2022–FY2024).
+
+Most RAG-vs-graph write-ups stop after beating vanilla cosine search. We went one step further and added a **matched non-graph control** (`matched_nograph`) with identical BM25, dense embeddings, company/year metadata, focused sub-queries, and balanced quotas — and ran a **deterministic retrieval ablation across all 371 official Real Estate test questions** so there is zero hand-waving about where the lift comes from.
 
 ---
 
-## The Setup (Zero Leakage, Fair Baselines)
+## The Setup (Zero Leakage, Strict Context Budget, 4 Arms)
 
-- **Corpus:** 410 unique raw SEC 10-K excerpts across FY2022 (129), FY2023 (140), and FY2024 (141). All dataset graph/hop labels were stripped before ingestion.
-- **Official test slice:** 60 stratified questions (`seed=42`, 20 `cross_company`, 20 `cross_year`, 20 `intra_doc`; 30 2-hop and 30 3-hop).
-- **Three arms on identical text (`top_k=6`, `max_context_chars=30,000`, `all-MiniLM-L6-v2`):**
-  1. `vector_rag` — dense cosine retrieval
-  2. `hybrid_rag` — dense + BM25 hybrid ablation (no graph)
-  3. `filinggraph` — SelfGraph chronological ingestion (`FY22 -> FY23 -> FY24`, `event_time`, `contradiction="supersede"`) into HydraDB v0.5+ (3,685 entities, 4,463 typed relations, 410/410 sources, $0.39 total ingestion cost)
-- **Models:** Same `DeepSeek-V4.1-Flash` QA model for all three arms; independent cross-family judge (`z-ai/glm-5.3`, 0/180 unscored).
-- **Reproducibility:** One command (`make eval`) regenerates every number, JSON trace, Markdown report, and chart.
+- **Corpus:** 410 unique raw SEC 10-K excerpts across FY2022 (129), FY2023 (140), and FY2024 (141). Every dataset graph/hop label was stripped before ingestion.
+- **Official test slices:**
+  - **N=60 stratified QA eval** (`seed=42`, 20 `cross_company`, 20 `cross_year`, 20 `intra_doc`; 30 2-hop, 30 3-hop) with `DeepSeek-V4.1-Flash` as the shared QA model and `z-ai/glm-5.3` as an independent cross-family judge (`0/240` unscored).
+  - **All N=371 official Real Estate test questions** for deterministic zero-LLM retrieval ablation (`make eval-ablation`).
+- **Four arms on the exact same text (`top_k=6`, strict `<=30,000` char context cap, `all-MiniLM-L6-v2`):**
+  1. `vector_rag` — fair dense cosine retrieval
+  2. `hybrid_rag` — dense + BM25 hybrid retrieval
+  3. `matched_nograph` — identical dense + BM25 + company/year metadata + focused sub-queries + balanced quotas, **graph OFF** (`graph_mode="none"`)
+  4. `filinggraph` — chronological SelfGraph ingestion (`FY22 -> FY23 -> FY24`, `event_time`, `contradiction="supersede"`) into HydraDB v0.5.0 (**3,685 entities**, **4,463 typed relations**, **8,295 Evidence mappings**, **410/410 sources**; `$0.3936` recorded for the 275-chunk resume pass / `~$0.59` extrapolated for a fresh 410-chunk ingest)
+- **Reproducibility:** One command (`make eval`) regenerates every JSON trace, the 371-question ablation, the Markdown report, and the chart.
 
 ---
 
 ## The Numbers (`make eval`)
 
+### 1. End-to-End 4-Arm QA Evaluation (N=60 Stratified)
+
 | Arm | Strict Acc | Mean Score | All-Hops Recall | Wrong Answers | Cost / Q | p50 Latency |
 |---|---:|---:|---:|---:|---:|---:|
-| Dense Vector RAG | 16.7% | 45.0% | 11.7% | 16 / 60 | $0.00131 | 13.61s |
-| Hybrid BM25 + Dense | 25.0% | 55.8% | 16.7% | 8 / 60 | $0.00141 | 14.81s |
-| **FilingGraph (HydraDB + SelfGraph)** | **46.7%** | **71.7%** | **35.0%** | **2 / 60** | **$0.00163** | **20.74s** |
+| Dense Vector RAG | 16.7% | 46.7% | 11.7% | 14 / 60 | $0.00132 | 9.85s |
+| Hybrid BM25 + Dense | 26.7% | 57.5% | 16.7% | 7 / 60 | $0.00153 | 13.29s |
+| Matched No-Graph Control | 53.3% | 72.5% | 36.7% | 5 / 60 | $0.00132 | 14.24s |
+| **FilingGraph (HydraDB + SelfGraph)** | **48.3%** | **71.7%** | **43.3%** | **3 / 60** | **$0.00119** | **15.49s** |
 
-Look at where the margin comes from:
+- **vs Dense Vector RAG:** **+31.7 pts strict accuracy** (95% CI `[+20.0%, +45.0%]`, **28 soft wins / 2 losses**), **+31.6 pts all-hops recall** (`43.3% vs 11.7%`), and **cheaper per question** (`$0.00119 vs $0.00132`).
+  - `cross_company`: `5.0%` → **`45.0%`** (9x strict; `0.0%` → `25.0%` all-hops)
+  - `cross_year`: `10.0%` → **`50.0%`** (5x strict; `0.0%` → `50.0%` all-hops)
+  - `3_hop`: `13.3%` → **`40.0%`** (3x strict; `3.3%` → `33.3%` all-hops)
+- **vs Hybrid BM25 + Dense:** **+21.7 pts strict accuracy** (95% CI `[+10.0%, +35.0%]`, **20 soft wins / 3 losses**).
 
-- **Cross-year (n=20):** Vector RAG **5.0%** → Hybrid **10.0%** → **FilingGraph 60.0%** (**+55.0 pts**, 12x)
-- **Cross-company (n=20):** Vector RAG **5.0%** → Hybrid **20.0%** → **FilingGraph 35.0%** (**+30.0 pts**, 7x)
-- **3-hop questions (n=30):** Vector RAG **10.0%** → Hybrid **16.7%** → **FilingGraph 40.0%** (**+30.0 pts**, 4x)
-- **Paired significance:** **30 wins vs 3 losses** against Vector RAG (`+30.0%`, 95% bootstrap CI `[+18.3%, +43.3%]`) and **18 wins vs 5 losses** against Hybrid RAG (`+21.7%`, 95% CI `[+8.3%, +35.0%]`).
-- **Incremental QA cost:** `+$0.00032` per question over Vector RAG.
+### 2. What the Matched Control Actually Revealed (All 371 Questions)
+
+This is the part most demos leave out — and it is the most interesting finding in the entire project:
+
+| Arm (All N=371 Official Test Questions) | All-Hops Recall | 95% CI | Hop Recall | Cross-Company | Cross-Year | Intra-Doc |
+|---|---:|---|---:|---:|---:|---:|
+| `vector_rag` | 55/371 (14.8%) | `[11.3%, 18.6%]` | 35.1% | 2.1% | 15.6% | 18.2% |
+| `hybrid_rag` | 74/371 (20.0%) | `[15.6%, 24.3%]` | 46.2% | 6.2% | 21.0% | 23.4% |
+| `matched_nograph` (graph OFF) | 143/371 (38.5%) | `[33.7%, 43.1%]` | 67.8% | 25.0% | 45.7% | 33.6% |
+| **`filinggraph_evidence` (HydraDB Evidence ON)** | **155/371 (41.8%)** | **`[36.7%, 46.6%]`** | **68.4%** | **25.0%** | **45.2%** | **43.1%** |
+
+Look closely at both halves of the truth:
+1. **Honest attribution:** Metadata-aware multi-entity / multi-year query decomposition and balanced quotas (`vector 14.8% -> matched_nograph 38.5%`) explain the largest chunk of the raw lift over naive vector search — and on N=60 LLM QA, `filinggraph` (`48.3%` strict / `71.7%` score, winning `cross_year` `50.0% vs 45.0%` with fewer wrong answers `3 vs 5`) and `matched_nograph` (`53.3% / 72.5%`) are statistically tied (`5W / 6L / 49T` soft, CI `[-6.7%, +4.2%]`).
+2. **Real, statistically significant graph-only lift:** Turning **ONLY** HydraDB `Evidence` co-entity bridges ON lifts all-hops recall across all 371 questions from **38.5% to 41.8%** (**23 wins / 11 losses**, **+3.2%**, 95% CI `[+0.3%, +6.5%]` excluding zero) — including a **+9.5 pt jump on `intra_doc` footnotes** (`43.1% vs 33.6%`) where company/year metadata cannot help because both hops live in the same filing! And on N=60, `filinggraph` beats `matched_nograph` on all-hops recall across every single topology (`43.3% vs 36.7%`).
 
 *(Attach `results/benchmark_chart.png` here.)*
 
 ---
 
-## Three Real Failures Vector RAG Couldn't Solve
+## Three Verbatim Wins Where Dense Vector RAG Dropped a Hop
 
-**1. Cross-company 2-hop (both Vector and Hybrid failed):**
-*"What is the combined total NRSF (in thousands) of data centers in Denver, CO, operated by AMT, and the total GLA of Cherry Creek Shopping Center in Denver, CO, in which SPG holds a 44.0% ownership interest?"*
-- **Vector RAG (`wrong`):** Found AMT's 38k NRSF (`AMT_10k_2024::page_32::chunk_4`), missed SPG's property schedule, and refused to total them.
-- **FilingGraph (`correct`, 2/2 hops):** Walked HydraDB entities across both issuers, pulled `SPG_10k_2024::page_41::chunk_2` (1,244,146 GLA), and returned the exact gold total (`1,282,146`).
+All three records below come verbatim from `results/eval_results.json`:
 
-**2. Cross-year 3-hop (both Vector and Hybrid failed):**
-*"How did the net book value of AMT's acquired licenses and other intangibles change from 2022 to 2024?"*
-- **Vector RAG (`wrong`):** Missed both the FY2022 and FY2024 intangible footnotes and refused.
-- **FilingGraph (`correct`, 2/2 hops):** Followed HydraDB's cross-year entity bridge from `AMT_10k_2022::page_103::chunk_2` (`$1,758.7M`) to `AMT_10k_2024::page_106::chunk_4` (`$1,119.0M -> $926.4M`, ~47% decline as accumulated amortization rose from `$49.2M` to `$480.4M`).
+**1. Cross-company 3-hop (`qualitative_3hop_cross_company_type1-00059` — Vector `wrong`, Hybrid `partial`, FilingGraph `correct`, 2/2 gold chunks):**
+*"How does AMT's use of subsidiary equity interests as collateral for the $525.0 million Series 2015-2 Notes compare with SPG's strategy of monetizing equity interests through disposals, particularly in light of SPG's $18.8 million gain from such transactions?"*
+- **Vector RAG (`wrong`):** Pulled FY2024 AMT/SPG chunks, missed the FY2022 Series 2015-2 Notes collateral disclosure (`AMT_10k_2022::page_117::chunk_1`) and SPG's FY2022 disposal note (`SPG_10k_2022::page_63::chunk_1`), and reported the $525.0M figure missing.
+- **FilingGraph (`correct`):** Walked the live HydraDB path `Series 2015-2 Notes → SUBJECT_TO → Financial Covenants ← SUBJECT_TO ← SPG → REPORTS_METRIC → Disposals and Deconsolidations`, recalled both exact FY2022 gold chunks, and detailed both AMT's GTP Acquisition Partners collateral pledge and SPG's disposal monetization.
 
-**3. Three-year trajectory (both Vector and Hybrid failed):**
-*"How did AMT's 'Other miscellaneous current assets' evolve from 2022 ($80.6M) to 2023 ($347.6M), and then to 2024 ($126.0M)?"*
-- **Vector RAG (`wrong`, 0/3 hops):** Pulled unrelated 2024 cash-flow and tax chunks.
-- **FilingGraph (`correct`, 3/3 hops):** Recovered all three exact balance-sheet footnotes across three separate annual filings (`AMT_10k_2022::page_98`, `AMT_10k_2023::page_98`, `AMT_10k_2024::page_101`).
+**2. Cross-year 2-hop (`quantitative_2hop_cross_year-00111` — Vector `wrong`, FilingGraph `correct`, 2/2 gold chunks):**
+*"How did the net value of SPG's acquired above market lease intangibles evolve from 2022 to 2023, and what does this indicate about the company's lease portfolio during that period?"*
+- **Vector RAG (`wrong`):** Retrieved only FY2022 (`2020/2021` comparative figures) and failed to find the FY2023 table.
+- **FilingGraph (`correct`):** Bridged `SPG → REPORTS_METRIC → Acquired Above Market Lease Intangibles (2022-12-31)` and `Accumulated Amortization → IMPACTS → Acquired Above Market Lease Intangibles (2023-12-31)` across `SPG_10k_2022::page_107::chunk_8` and `SPG_10k_2023::page_103::chunk_4`, quantifying the exact net decline from `$10,696K` to `$5,629K` (`-$5,067K`, ~47%).
 
----
-
-## What the Graph Actually Did That Vectors Can't
-
-1. **Temporal supersession (`event_time` + `contradiction="supersede"`):** Ingesting FY22 → FY23 → FY24 in order lets HydraDB mark older `MATURES_ON` and `HAS_CAPACITY` terms as `SUPERSEDED` while keeping `as_of` point-in-time queries intact (118 superseded edges surfaced during the 60-question run).
-2. **Shortest-path bridging (`graph.find_path`):** 229 connecting paths walked live across HydraDB during the eval — explicitly linking issuers, instruments, risks, and regulations instead of relying on bag-of-chunks cosine overlap.
-3. **2-hop HydraDB Evidence bridges:** Following rare extracted entities (`df <= 18`) from a high-confidence seed excerpt directly to its twin disclosure in another fiscal year, another issuer's filing, or a footnote table in the same 10-K.
-4. **Bonus OSS finding on SelfGraph + HydraDB ([hydra-db/selfgraph#1407](https://github.com/hydra-db/selfgraph/issues/1407)):** While profiling our 3,685-entity SEC 10-K graph, we found that `SelfGraph._traverse()` fetches all outgoing edges of reached hub entities (`company:amt`, `company:spg` — 2,832 rows across 7 skip-paged queries) before discarding 97.4% of them in `_within()`. Restricting the induced-edge lookup to `from_in=missing, to_in=missing` returned the exact same 49 edges in 1 query and 25 rows (113x fewer rows, 4x faster on HydraDB 0.5.0).
+**3. Intra-doc 2-hop footnote cascade (`quantitative_2hop_intra_doc-00572` — Vector `wrong`, FilingGraph `correct`, 2/2 gold chunks):**
+*"What is the total amount of perpetual land easement payments reported by AMT in the cash flows from financing activities for both periods mentioned in the provided excerpts, and how does this impact the company's deferred financing costs?"*
+- **Vector RAG (`wrong`, 0/2 hops):** Pulled unrelated 2022 financing paragraphs and missed both FY2024 `page_136` chunks.
+- **FilingGraph (`correct`, 2/2 hops):** Followed `AMT → REPORTS_METRIC → Perpetual Land Easement` (backed by both `AMT_10k_2024::page_136::chunk_3` and `chunk_5`) + `AMT → REPORTS_METRIC → Deferred Financing Costs`, returning the exact `$32.7M + $38.7M = $71.4M` total and its line-item impact.
 
 ---
 
-## Why Analysts Would Pay for This
+## Four Things the Graph Does That Flat Vectors Structurally Cannot
 
-Credit, high-yield, REIT, and M&A diligence teams do not want a chatbot that paraphrases one chunk. They want an audit-ready **Diligence Dossier**: the answer, the exact traversed relation chain, the muted prior-year disclosure that got superseded, and the clickable 10-K page citation — runnable inside a private HydraDB VPC.
+1. **Changed-target temporal supersession (`event_time` + `contradiction="supersede"`):** Querying HydraDB's edge history grouped by `(from_entity, relation_type)` surfaces **205 changed-target supersession chains** across the 410 filings (e.g., `2021 Multicurrency Credit Facility —[MATURES_ON]→ June 30, 2025 [SUPERSEDED]` replaced by `July 1, 2026 [CURRENT]`), with **157 superseded edges** surfaced during the 60-question run.
+2. **Point-in-time `as_of` snapshots:** Analysts can ask what a facility's maturity or capacity was `as_of=2022-12-31` and read the valid FY2022 relation version without FY2024 edits leaking backward.
+3. **Walked shortest connecting paths (`graph.find_path`):** **229** multi-hop connecting paths walked live across **57/60** questions, each edge citing exact `source_file::page_id::chunk_id` evidence — plus deterministic pre-generation abstention when evidence is missing.
+4. **Upstream SelfGraph + HydraDB OSS performance finding ([hydra-db/selfgraph#1407](https://github.com/hydra-db/selfgraph/issues/1407)):** Profiling our 3,685-entity graph on HydraDB 0.5.0 uncovered that `SelfGraph._traverse()` scans every outgoing edge of reached hub nodes (`company:amt`, `company:spg` — 2,832 rows across 7 skip-paged queries) before discarding 97.4% in `_within()`. Replacing the unbounded scan with a 1-call `from_in=missing, to_in=missing` induced-edge lookup (plus bounded degree probes to preserve `hubs` for `bfs`/`dfs`/`ppr`) returns the exact same 49 edges in 25 rows — **113x fewer rows and 4.0x faster**.
 
-Clone the repo and rerun every number yourself:
+---
+
+## Reproduce Every Number Yourself
 
 **Repo:** https://github.com/cipoklean/filinggraph
 
 ```bash
 git clone https://github.com/cipoklean/filinggraph.git
 cd filinggraph
-make up && make ingest && make eval && make serve
+uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"
+make up && make dataset && make ingest && make eval && make serve
 ```

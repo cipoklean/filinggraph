@@ -5,7 +5,7 @@ import json
 import random
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -38,6 +38,9 @@ class LLMCallResult:
     completion_tokens: int
     cost_usd: float
     latency_s: float
+    cost_source: str = "fallback"
+    attempts: int = 1
+    raw_usage: dict[str, Any] = field(default_factory=dict)
 
 
 def _extract_json_object(text: str) -> dict[str, Any]:
@@ -98,11 +101,11 @@ class OpenAICompatClient:
     async def __aexit__(self, *args: object) -> None:
         await self.aclose()
 
-    def _compute_cost(self, usage: dict[str, Any], prompt_tokens: int, completion_tokens: int) -> float:
+    def _compute_cost(self, usage: dict[str, Any], prompt_tokens: int, completion_tokens: int) -> tuple[float, str]:
         provider_cost = usage.get("cost")
         if isinstance(provider_cost, (int, float)) and provider_cost >= 0:
-            return float(provider_cost)
-        return (prompt_tokens * self.price_in_per_m + completion_tokens * self.price_out_per_m) / 1_000_000.0
+            return float(provider_cost), "provider"
+        return (prompt_tokens * self.price_in_per_m + completion_tokens * self.price_out_per_m) / 1_000_000.0, "fallback"
 
     async def complete(
         self,
@@ -128,11 +131,11 @@ class OpenAICompatClient:
         if extra_params:
             payload.update(extra_params)
 
+        t_wall_start = time.perf_counter()
         last_err: Exception | None = None
         for attempt in range(self.max_retries):
             try:
                 async with self._sem:
-                    t0 = time.perf_counter()
                     resp = await self._client.post("/chat/completions", json=payload)
                 if resp.status_code in (408, 409, 429, 500, 502, 503, 504):
                     raise httpx.HTTPStatusError(
@@ -142,19 +145,22 @@ class OpenAICompatClient:
                     )
                 resp.raise_for_status()
                 data = resp.json()
-                latency_s = time.perf_counter() - t0
+                latency_s = time.perf_counter() - t_wall_start
                 msg = data["choices"][0]["message"]
                 content = (msg.get("content") or "").strip()
                 usage = data.get("usage") or {}
                 pt = int(usage.get("prompt_tokens") or 0)
                 ct = int(usage.get("completion_tokens") or 0)
-                cost = self._compute_cost(usage, pt, ct)
+                cost, cost_source = self._compute_cost(usage, pt, ct)
                 return LLMCallResult(
                     content=content,
                     prompt_tokens=pt,
                     completion_tokens=ct,
                     cost_usd=cost,
                     latency_s=latency_s,
+                    cost_source=cost_source,
+                    attempts=attempt + 1,
+                    raw_usage=dict(usage) if isinstance(usage, dict) else {},
                 )
             except Exception as exc:
                 last_err = exc

@@ -26,6 +26,7 @@ web/assets/moments/*
 web/assets/ui/*
 !web/assets/ui/base.css
 !web/assets/ui/cards.css
+!web/assets/ui/ui.js
 !web/assets/ui/window/
 __pycache__/
 *.pyc

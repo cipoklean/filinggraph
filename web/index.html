@@ -100,8 +100,10 @@ footer.closing { --padt: 150px; }
 }
 @media (max-width: 639px) {
   #prove-it .pair-switch__tabs .pair-tab, .pair-tab { min-height: 44px !important; }
-  .app.ui { grid-template-rows: minmax(0, 1fr); }
-  .app > .app__pane--list { display: none; }
+  .app.ui { grid-template-rows: auto minmax(0, 1fr); }
+  .app > .app__pane--list { max-height: none; }
+  .app > .app__pane--list::after { display: none; }
+  .app > .app__pane--list .ui-win__body { display: none; }
   .app > .app__pane + .app__pane { border-top: 0; }
 }
 
@@ -146,7 +148,7 @@ footer.closing { --padt: 150px; }
 /* prove-it table + switcher */
 .bt { border: 1px solid rgb(238 240 243 / .14); border-radius: 12px; }
 .bt__head { border-radius: 11px 11px 0 0; }
-.bt__head, .bt__row { display: grid; grid-template-columns: 4fr 8fr 8fr 8fr; }
+.bt__head, .bt__row { display: grid; grid-template-columns: 5fr 6fr 6fr 6fr 6fr; }
 .bt__head { background: rgb(238 240 243 / .06); font: 500 11px/1 var(--font-mono); letter-spacing: .05em; text-transform: uppercase; color: var(--p-inv-muted); }
 .bt__head > div, .bt__row > div { padding: 6px 14px; }
 .bt__row { border-top: 1px solid rgb(238 240 243 / .1); font-size: 13px; }
@@ -200,7 +202,7 @@ footer.closing { --padt: 150px; }
   .pair-switch .dossier__lbl { margin-top: 0; }
   #prove-it .section-head { margin-bottom: 16px; }
   #buyers { --padt: 88px; --padb: 56px; }
-  #architecture { --padt: 48px; }
+  #architecture { --padt: 32px; }
   .dg-frame .panel { min-height: 264px; }
   @media (max-width: 1023px) {
     .dg-frame .panel { min-height: 400px; }
@@ -226,10 +228,13 @@ footer.closing { --padt: 150px; }
   .ly-collage .pc-path .pc-rel, .ly-collage .pc-stat small { color: #5d6470 !important; }
 }
 @media (max-width: 760px) {
-  .bt__row { grid-template-columns: 2fr 3fr; }
-  .bt__head { display: none; }
+  .bt__head, .bt__row { grid-template-columns: 5fr 6fr 6fr 6fr 6fr; }
+  .bt__head { font-size: 7.5px; }
+  .bt__head > div, .bt__row > div { padding: 4px 5px; }
+  .bt__row { font-size: 10px; }
+  .bt__row .num { font-size: 10.5px; }
   .pair-view { grid-template-columns: 1fr; gap: 0; }
-  .pair-col { border-left: 0; border-right: 0; border-radius: 0; padding: 12px 0; }
+  #prove-it .pair-col { border-left: 0; border-right: 0; border-radius: 0; padding: 12px 0; }
   .faq__item { padding: 12px 0; }
   .dg .dg-node--tile > .dg-cap, .dg[data-tier] .dg-node--tile > .dg-cap { max-width: 76px; }
   .dg .dg-node--tile > .dg-cap .dg-cap__l { font-size: 10px; }
@@ -353,7 +358,7 @@ footer.closing { --padt: 150px; }
           <div class="ly-piece card pc-stat" style="left: 56%; top: 12%; width: 40%">
             <span class="pc-tag" style="color:#8e8f92">Vector RAG baseline</span>
             <span class="pc-num">0.0%</span>
-            <small>cross-company &amp; cross-year all-hops recall · 15.0% strict accuracy · N=60</small>
+            <small>cross-company &amp; cross-year all-hops recall · 16.7% strict accuracy · N=60</small>
           </div>
           <div class="ly-piece card pc-term" style="left: 28%; top: 66%; width: 68%">
             <span class="pc-q">as_of = 2023-12-31</span>
@@ -413,7 +418,7 @@ footer.closing { --padt: 150px; }
         <div class="app__pane app__pane--open">
           <div class="dossier" id="dossier-body">
             <p class="dossier__q" id="d-q">How has the maturity date and borrowing capacity of the 2021 Multicurrency Credit Facility evolved between 2022 and 2023?</p>
-            <p class="dossier__a" id="d-answer">Between the FY2022 and FY2023 10-K filings, AMT amended the 2021 Multicurrency Credit Facility: on June 29, 2023 the maturity was extended and total revolving borrowing capacity stood at $6.0 billion <a class="src-pill" href="#src-1">1</a>. The prior-year terms remain in the graph as a superseded relation version <a class="src-pill" href="#src-2">2</a>, so an <code>as_of</code> read still returns the FY2022 position <a class="src-pill" href="#src-3">3</a>.</p>
+            <p class="dossier__a" id="d-answer">Between the FY2022 and FY2023 10-K filings, AMT amended the 2021 Multicurrency Credit Facility: on June 29, 2023 the maturity was extended and total revolving borrowing capacity stood at $6.0 billion <a class="src-pill" href="#src-1">1</a>. The prior-year terms remain in the graph as a superseded relation version <a class="src-pill" href="#src-2">2</a>, so an <code>as_of</code> read still returns the FY2022 position.</p>
             <div>
               <p class="dossier__lbl">HydraDB graph paths</p>
               <div class="dossier__paths" id="d-paths">
@@ -450,42 +455,42 @@ footer.closing { --padt: 150px; }
     <div class="wrap">
       <div class="section-head">
         <h2 id="prove-h">Benchmark comparison: the official test split</h2>
-        <p>N=60 stratified official test split, GICS Real Estate. QA DeepSeek-V4.1-Flash, judge z-ai/glm-5.3. Reproduce with <code>make eval</code>.</p>
+        <p>N=60 stratified official test split, GICS Real Estate, four arms; N=371 deterministic retrieval ablation below (41.8% vs 38.5% matched control, 95% CI +0.3% to +6.5%). QA DeepSeek-V4.1-Flash, judge z-ai/glm-5.3. Reproduce with <code>make eval</code>.</p>
       </div>
       <div class="bt" role="table" aria-label="Arm comparison" id="bench-table">
-        <div class="bt__head" role="row"><div role="columnheader">Metric</div><div role="columnheader">Dense Vector RAG</div><div role="columnheader">Hybrid BM25 + RAG</div><div role="columnheader">FilingGraph (HydraDB)</div></div>
-        <div class="bt__row" role="row"><div role="rowheader">Strict accuracy</div><div class="num" role="cell">16.7%</div><div class="num" role="cell">25.0%</div><div class="num num--accent" role="cell" data-bench="filinggraph.strict_accuracy">46.7%</div></div>
-        <div class="bt__row" role="row"><div role="rowheader">Mean score</div><div class="num" role="cell">45.0%</div><div class="num" role="cell">55.8%</div><div class="num num--accent" role="cell" data-bench="filinggraph.mean_score">71.7%</div></div>
-        <div class="bt__row" role="row"><div role="rowheader">All-hops recall</div><div class="num" role="cell">11.7%</div><div class="num" role="cell">16.7%</div><div class="num num--accent" role="cell" data-bench="filinggraph.all_hops_recall">35.0%</div></div>
-        <div class="bt__row" role="row"><div role="rowheader">cross_year strict</div><div class="num" role="cell">5.0%</div><div class="num" role="cell">10.0%</div><div class="num num--accent" role="cell" data-bench="filinggraph.cy_strict">60.0%</div></div>
-        <div class="bt__row" role="row"><div role="rowheader">cross_company strict</div><div class="num" role="cell">5.0%</div><div class="num" role="cell">20.0%</div><div class="num num--accent" role="cell" data-bench="filinggraph.cc_strict">35.0%</div></div>
-        <div class="bt__row" role="row"><div role="rowheader">Mean cost / question</div><div class="num" role="cell">$0.00131</div><div class="num" role="cell">$0.00141</div><div class="num num--accent" role="cell" data-bench="filinggraph.mean_cost_usd">$0.00163</div></div>
+        <div class="bt__head" role="row"><div role="columnheader">Metric</div><div role="columnheader">Dense Vector RAG</div><div role="columnheader">Hybrid BM25 + RAG</div><div role="columnheader">Matched No-Graph</div><div role="columnheader">FilingGraph (HydraDB)</div></div>
+        <div class="bt__row" role="row"><div role="rowheader">Strict accuracy</div><div class="num" role="cell" data-bench="vector_rag.strict_accuracy">16.7%</div><div class="num" role="cell" data-bench="hybrid_rag.strict_accuracy">26.7%</div><div class="num" role="cell" data-bench="matched_nograph.strict_accuracy">53.3%</div><div class="num num--accent" role="cell" data-bench="filinggraph.strict_accuracy">48.3%</div></div>
+        <div class="bt__row" role="row"><div role="rowheader">Mean score</div><div class="num" role="cell" data-bench="vector_rag.mean_score">46.7%</div><div class="num" role="cell" data-bench="hybrid_rag.mean_score">57.5%</div><div class="num" role="cell" data-bench="matched_nograph.mean_score">72.5%</div><div class="num num--accent" role="cell" data-bench="filinggraph.mean_score">71.7%</div></div>
+        <div class="bt__row" role="row"><div role="rowheader">All-hops recall</div><div class="num" role="cell" data-bench="vector_rag.all_hops_recall">11.7%</div><div class="num" role="cell" data-bench="hybrid_rag.all_hops_recall">16.7%</div><div class="num" role="cell" data-bench="matched_nograph.all_hops_recall">36.7%</div><div class="num num--accent" role="cell" data-bench="filinggraph.all_hops_recall">43.3%</div></div>
+        <div class="bt__row" role="row"><div role="rowheader">cross_year strict</div><div class="num" role="cell" data-bench="vector_rag.cy_strict">10.0%</div><div class="num" role="cell" data-bench="hybrid_rag.cy_strict">10.0%</div><div class="num" role="cell" data-bench="matched_nograph.cy_strict">45.0%</div><div class="num num--accent" role="cell" data-bench="filinggraph.cy_strict">50.0%</div></div>
+        <div class="bt__row" role="row"><div role="rowheader">cross_company strict</div><div class="num" role="cell" data-bench="vector_rag.cc_strict">5.0%</div><div class="num" role="cell" data-bench="hybrid_rag.cc_strict">25.0%</div><div class="num" role="cell" data-bench="matched_nograph.cc_strict">50.0%</div><div class="num num--accent" role="cell" data-bench="filinggraph.cc_strict">45.0%</div></div>
+        <div class="bt__row" role="row"><div role="rowheader">Mean cost / question</div><div class="num" role="cell" data-bench="vector_rag.mean_cost_usd">$0.00132</div><div class="num" role="cell" data-bench="hybrid_rag.mean_cost_usd">$0.00153</div><div class="num" role="cell" data-bench="matched_nograph.mean_cost_usd">$0.00132</div><div class="num num--accent" role="cell" data-bench="filinggraph.mean_cost_usd">$0.00119</div></div>
       </div>
       <div class="pair-switch" id="pair-switch">
         <p class="dossier__lbl" style="color:var(--p-inv-muted)">Paired questions: where dense retrieval drops a hop</p>
         <div class="pair-switch__tabs" id="pair-tabs">
-          <button class="pair-tab is-on" type="button" data-pair="0">Denver NRSF + GLA</button>
-          <button class="pair-tab" type="button" data-pair="1">Intangibles FY22–24</button>
-          <button class="pair-tab" type="button" data-pair="2">Current assets 3-yr</button>
+          <button class="pair-tab is-on" type="button" data-pair="0">Series 2015-2 Notes</button>
+          <button class="pair-tab" type="button" data-pair="1">SPG Lease Intangibles</button>
+          <button class="pair-tab" type="button" data-pair="2">Land Easement Cash Flow</button>
         </div>
         <div class="pair-view" id="pair-view">
           <div class="pair-col" id="pair-vec">
             <div class="pair-col__h">Vector RAG answer <span class="v-chip v-chip--wrong" id="pv-verdict">wrong</span></div>
-            <p id="pv-q">What is the combined total NRSF (in thousands) of data centers in Denver, CO, operated by AMT, and the total GLA of Cherry Creek Shopping Center in Denver, CO, in which SPG holds a 44.0% ownership interest?</p>
-            <p id="pv-a">The AMT data center NRSF for Denver, CO is 38 thousand square feet (2 data centers). However, the provided context does not contain any figure for the total GLA of Cherry Creek Shopping Center in Denver, CO, nor any reference to SPG's 44.0% ownership interest in that property. That figure is missing from the context, so the combined total cannot be calculated.</p>
-            <p class="hops" id="pv-hops">gold: AMT_10k_2024.pdf::page_32::chunk_4 + SPG_10k_2024.pdf::page_41::chunk_2 · retrieved: AMT page 32 plus 5 distractors, SPG page 41 missed</p>
+            <p id="pv-q">How does AMT's use of subsidiary equity interests as collateral for the $525.0 million Series 2015-2 Notes compare with SPG's strategy of monetizing equity interests through disposals, particularly in light of SPG's $18.8 million gain from such transactions?</p>
+            <p id="pv-a">The provided context does not contain the $525.0 million Series 2015-2 Notes figure, nor does it describe AMT pledging subsidiary equity interests as collateral for those notes. … The specific $18.8 million gain referenced in the question does not appear in the provided context, so that figure cannot be verified here.</p>
+            <p class="hops" id="pv-hops">gold: AMT_10k_2022.pdf::page_117::chunk_1 + SPG_10k_2022.pdf::page_63::chunk_1 · retrieved: 6 chunks, both gold filings missed</p>
           </div>
           <div class="pair-col" id="pair-fg">
             <div class="pair-col__h">FilingGraph answer <span class="v-chip v-chip--correct" id="pf-verdict">correct</span></div>
-            <p id="pf-q">The combined total is 1,282 thousand square feet: AMT operates 2 Denver data centers totaling 38 thousand NRSF, and SPG's Cherry Creek Shopping Center in Denver contributes 1,244,146 GLA at a 44.0% ownership interest. 38 + 1,244 = 1,282 thousand.</p>
-            <p class="hops" id="pf-hops">paths: AMT → <span class="rel-pill">HAS_SEGMENT</span> → Data Centers → <span class="rel-pill">OPERATES_IN</span> → Denver · SPG → <span class="rel-pill">DISCLOSES</span> → Cherry Creek GLA · both gold chunks cited</p>
+            <p id="pf-q">AMT's Series 2015-2 Notes ($525.0 million) are secured by mortgages on the 2015 Secured Sites and a security interest in substantially all personal property of the GTP Entities — including GTP Acquisition Partners' equity interests in its subsidiaries. SPG instead monetizes equity interests through disposals and exchanges: in 2021 it recorded a $18.8 million gain on the sale of equity interests.</p>
+            <p class="hops" id="pf-hops">multi-hop path: Series 2015-2 Notes → <span class="rel-pill">SUBJECT_TO</span> → Financial Covenants ← <span class="rel-pill">SUBJECT_TO</span> ← SPG → <span class="rel-pill">REPORTS_METRIC</span> → Disposals and Deconsolidations</p>
           </div>
         </div>
       </div>
     </div>
   </section>
 
-  <section class="section" id="architecture" aria-labelledby="arch-h" style="--h:1;--hm:2">
+  <section class="section" id="architecture" aria-labelledby="arch-h" style="--hm:2">
     <div class="wrap">
       <div class="grid grid--top fill">
         <div class="span-5">
@@ -494,7 +499,7 @@ footer.closing { --padt: 150px; }
             <li><b>insert.text</b>: SelfGraph extracts typed entities and relations per chunk, under a fixed 10-type schema.</li>
             <li><b>contradiction="supersede"</b>: a new fiscal year writes a fresh relation version and invalidates the old one; nothing is overwritten.</li>
             <li><b>as_of</b>: point-in-time reads return the version valid at that date, so FY2022 answers survive FY2024 edits.</li>
-            <li><b>HydraDBStore</b>: retrieval runs PPR plus explicit shortest-path bridging between detected anchor entities.</li>
+            <li><b>HydraDBStore</b>: retrieval walks 2-hop Evidence co-entity bridges and live neighbors expansion, then find_path bridges the detected anchor entities; temporal diffs read each relation's (entity, type) version history.</li>
           </ul>
         </div>
         <div class="frame frame--split span-6 start-7 dg-frame">
@@ -504,7 +509,7 @@ footer.closing { --padt: 150px; }
             "input": {"label": "10-K filings", "icon": "ui:file-text", "meta": "410 chunks"},
             "core": {"label": "SelfGraph+HydraDB", "icon": "ui:git-branch"},
             "lanes": [
-              {"label": "Multi-hop paths", "icon": "ui:link-2", "meta": "PPR + bridge", "done": true},
+              {"label": "Multi-hop paths", "icon": "ui:link-2", "meta": "Evidence + path", "done": true},
               {"label": "Superseded FY diffs", "icon": "ui:clock", "meta": "versioned", "done": true},
               {"label": "Page citations", "icon": "ui:book-open", "meta": "chunk_uid", "done": true}
             ]
@@ -572,7 +577,7 @@ footer.closing { --padt: 150px; }
           <div class="faq__item"><h3>Does the ingestion process see gold annotations?</h3><p>No. Gold chunk ids live only in questions.jsonl and are used after answering, for recall scoring. Ingestion reads raw filing text only.</p></div>
           <div class="faq__item"><h3>Why does the vector baseline score 0% cross-hop?</h3><p>Dense top-k fills with chunks from the dominant ticker. On 2-hop cross-company and cross-year questions it recalls both hops 0.0% of the time on this split.</p></div>
           <div class="faq__item"><h3>How does FilingGraph answer as_of questions?</h3><p>Each relation carries revisions with event_time and invalidation. An as_of read filters to versions valid at that timestamp, returning the FY2022 position even after FY2024 amendments.</p></div>
-          <div class="faq__item"><h3>How do HydraDB and SelfGraph split the API work?</h3><p>HydraDB stores versioned entities and relations and serves Bolt queries. SelfGraph drives LLM extraction, schema enforcement, embeddings and PPR retrieval on top.</p></div>
+          <div class="faq__item"><h3>How do HydraDB and SelfGraph split the API work?</h3><p>HydraDB stores versioned entities and relations and serves Bolt queries. SelfGraph drives LLM extraction, schema enforcement, embeddings and multi-hop graph retrieval on top.</p></div>
           <div class="faq__item"><h3>Can FilingGraph serve 10-Qs and 8-Ks too?</h3><p>Yes. New filings ingest as more temporal relations on the same entities; prior 10-K positions stay queryable as superseded versions until new disclosures invalidate them.</p></div>
         </div>
       </div>
@@ -586,13 +591,16 @@ footer.closing { --padt: 150px; }
       <div class="section-head"><h2 id="close-h">Audit every 10-K claim to its filing page</h2></div>
       <a class="btn btn--primary" href="#dossier">Query filings</a>
       <pre class="close-log" aria-hidden="true">$ make eval
-vector_rag   strict 15.0%  all-hops 11.7%  cross_company 0.0%  cross_year 0.0%
-hybrid_rag   all-hops 16.7%  cross_company 5.0%  cross_year 5.0%
-filinggraph  path + page proof for every claim — hydrated live by make eval
+vector_rag       strict 16.7%  all-hops 11.7%
+hybrid_rag       strict 26.7%  all-hops 16.7%
+matched_nograph  strict 53.3%  all-hops 36.7%
+filinggraph      strict 48.3%  all-hops 43.3%
 
-paired question  qualitative_2hop_cross_company-00007
-  vector_rag   wrong · retrieved SPG chunks only, AMT hop dropped
-  filinggraph  full path: AMT → ISSUES_INSTRUMENT → 2021 Credit Facility → HAS_CAPACITY → $6.0B</pre>
+371-Q ablation   filinggraph 41.8% vs matched control 38.5%
+
+paired win       qualitative_3hop_cross_company_type1-00059
+  vector_rag   wrong · both gold filings missed
+  filinggraph  Series 2015-2 Notes → SUBJECT_TO → Financial Covenants ← SPG</pre>
     </div>
     <div class="closing__links">
       <div class="grid">

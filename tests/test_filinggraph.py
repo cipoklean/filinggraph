@@ -14,6 +14,7 @@ from filinggraph.corpus import (
     load_corpus,
     load_questions,
     select_stratified_questions,
+    validate_dataset_files,
 )
 from filinggraph.eval_harness import (
     ArmRunRecord,
@@ -22,11 +23,13 @@ from filinggraph.eval_harness import (
     summarize_arm,
 )
 from filinggraph.graph_store import (
+    FilingGraphRetriever,
     FilingGraphSelfGraphLLM,
+    LocalSentenceEmbedder,
     _canonicalize_company_name,
     _normalize_entity_type,
 )
-from filinggraph.vector_rag import FairVectorRAGIndex, HybridBM25RAGIndex
+from filinggraph.vector_rag import FairVectorRAGIndex, HybridBM25RAGIndex, pack_context_strict
 
 
 class StubEncoder:
@@ -196,8 +199,24 @@ def test_fair_vector_rag_topk_and_context_cap():
     res = idx.retrieve("borrowing capacity credit facility", top_k=2, max_context_chars=18_000)
     assert len(res.chunks) == 2
     assert res.chunks[0].chunk_uid == "AMT_10k_2023.pdf::p1::c1"
-    small = idx.retrieve("facility", top_k=4, max_context_chars=200)
-    assert len(small.context) <= 200 + 200  # cap enforced with per-block grace
+    for cap in (200, 600, 1500):
+        small = idx.retrieve("facility", top_k=4, max_context_chars=cap)
+        assert len(small.context) <= cap
+
+
+def test_pack_context_strict_enforces_exact_budget():
+    chunks = [_chunk(f"AMT_10k_2023.pdf::p{i}::c1", "A" * 2000) for i in range(1, 5)]
+    scores = [0.9, 0.8, 0.7, 0.6]
+    header = "HYDRADB GRAPH EVIDENCE PATHS:\n" + "\n".join(f"[G{i}] edge_{i}" for i in range(1, 13))
+    for cap in (120, 600, 2500, 5000):
+        _, _, ctx = pack_context_strict(chunks, scores, cap, header=header)
+        assert len(ctx) <= cap, f"context {len(ctx)} exceeded strict cap {cap}"
+
+
+def test_validate_dataset_files_without_parquet():
+    chunks, questions = validate_dataset_files()
+    assert len(chunks) == 410
+    assert len(questions) == 371
 
 
 def test_hybrid_bm25_ranking():
@@ -206,15 +225,242 @@ def test_hybrid_bm25_ranking():
     assert res.chunks[0].chunk_uid == "SPG_10k_2023.pdf::p3::c1"
 
 
+# ---------- graph ablation, temporal supersession, error surfacing, abstention ----------
+
+def test_graph_mode_evidence_bridge_beats_matched_nograph():
+    import asyncio
+    from types import SimpleNamespace
+
+    chunks = [
+        _chunk("AMT_10k_2023.pdf::p10::c1", "AMT disclosed the 2021 Multicurrency Credit Facility covenant terms", "AMT", 2023),
+        _chunk("AMT_10k_2023.pdf::p45::c1", "Footnote detail showing 3.5x leverage cap and $6.0B commitment", "AMT", 2023),
+        _chunk("AMT_10k_2023.pdf::p11::c1", "AMT annual corporate disclosure overview for tower operations and leases", "AMT", 2023),
+        _chunk("AMT_10k_2023.pdf::p12::c1", "AMT general portfolio commentary regarding regional communications sites", "AMT", 2023),
+    ]
+
+    class FakeEntitiesAPI:
+        async def list(self, limit=500, cursor=None):
+            return SimpleNamespace(
+                items=[
+                    SimpleNamespace(id="financialinstrument:2021_mcf", name="2021 Multicurrency Credit Facility", type="FinancialInstrument", aliases=[]),
+                ],
+                next_cursor=None,
+            )
+
+    class FakeStore:
+        async def match_nodes(self, ns, label, limit=1000, id_gt=None):
+            if id_gt is not None:
+                return []
+            return [
+                {"id": "ev1", "target_id": "financialinstrument:2021_mcf", "source_id": "AMT_10k_2023.pdf::p10::c1", "source_version": "sv1"},
+                {"id": "ev2", "target_id": "financialinstrument:2021_mcf", "source_id": "AMT_10k_2023.pdf::p45::c1", "source_version": "sv2"},
+            ]
+
+    fake_graph = SimpleNamespace(namespace="test_ns", entities=FakeEntitiesAPI(), store=FakeStore())
+    embedder = LocalSentenceEmbedder("stub-model", encoder=StubEncoder())
+    ret = FilingGraphRetriever(fake_graph, chunks, embedder)
+
+    async def _run():
+        r_none = await ret.retrieve("AMT 2021 Multicurrency Credit Facility covenant", top_k=2, max_context_chars=18000, graph_mode="none")
+        r_ev = await ret.retrieve("AMT 2021 Multicurrency Credit Facility covenant", top_k=2, max_context_chars=18000, graph_mode="evidence_only")
+        return [c.chunk_uid for c in r_none.chunks], [c.chunk_uid for c in r_ev.chunks]
+
+    none_uids, ev_uids = asyncio.run(_run())
+    assert "AMT_10k_2023.pdf::p10::c1" in none_uids
+    assert "AMT_10k_2023.pdf::p45::c1" not in none_uids
+    assert "AMT_10k_2023.pdf::p45::c1" in ev_uids
+
+
+def test_changed_target_temporal_supersession_grouping():
+    import asyncio
+    from types import SimpleNamespace
+
+    chunks = [
+        _chunk("AMT_10k_2022.pdf::p50::c1", "Facility matures January 31, 2026", "AMT", 2022),
+        _chunk("AMT_10k_2023.pdf::p52::c1", "Facility extended to mature January 31, 2027", "AMT", 2023),
+    ]
+
+    class FakeEntitiesAPI:
+        async def list(self, limit=500, cursor=None):
+            return SimpleNamespace(
+                items=[
+                    SimpleNamespace(id="financialinstrument:fac", name="2021 Credit Facility", type="FinancialInstrument", aliases=[]),
+                    SimpleNamespace(id="termvalue:2026", name="January 31, 2026", type="TermValue", aliases=[]),
+                    SimpleNamespace(id="termvalue:2027", name="January 31, 2027", type="TermValue", aliases=[]),
+                ],
+                next_cursor=None,
+            )
+
+    class FakeStore:
+        async def match_nodes(self, ns, label, limit=1000, id_gt=None):
+            if id_gt is not None:
+                return []
+            return [
+                {"id": "ev1", "target_id": "rel:1", "source_id": "AMT_10k_2022.pdf::p50::c1", "source_version": "sv1"},
+                {"id": "ev2", "target_id": "rel:2", "source_id": "AMT_10k_2023.pdf::p52::c1", "source_version": "sv2"},
+            ]
+
+        async def match_edges(self, ns, *, from_label, to_label, from_in, type, current_only=False, limit=200):
+            if type != "MATURES_ON":
+                return []
+            return [
+                {
+                    "from_id": "financialinstrument:fac",
+                    "to_id": "termvalue:2026",
+                    "type": "MATURES_ON",
+                    "props": {"id": "rel:1", "event_time": "2022-12-31", "invalidated_at": "2023-12-31", "invalidated_by": "rel:2", "source_version": "sv1"},
+                },
+                {
+                    "from_id": "financialinstrument:fac",
+                    "to_id": "termvalue:2027",
+                    "type": "MATURES_ON",
+                    "props": {"id": "rel:2", "event_time": "2023-12-31", "invalidated_at": None, "source_version": "sv2"},
+                },
+            ]
+
+    fake_graph = SimpleNamespace(namespace="test_ns", entities=FakeEntitiesAPI(), store=FakeStore())
+    embedder = LocalSentenceEmbedder("stub-model", encoder=StubEncoder())
+    ret = FilingGraphRetriever(fake_graph, chunks, embedder)
+    chains = asyncio.run(ret.get_temporal_history(["financialinstrument:fac"]))
+    assert len(chains) == 1
+    ch = chains[0]
+    assert ch["has_superseded"] is True
+    assert ch["changed_target"] is True
+    assert ch["version_count"] == 2
+    assert ch["versions"][0].is_current is False
+    assert ch["versions"][0].to_name == "January 31, 2026"
+    assert ch["versions"][0].source_uids == ["AMT_10k_2022.pdf::p50::c1"]
+    assert ch["versions"][1].is_current is True
+    assert ch["versions"][1].to_name == "January 31, 2027"
+
+
+def test_strict_graph_errors_surface_instead_of_silent_fallback():
+    import asyncio
+    from types import SimpleNamespace
+
+    chunks = _mini_corpus()
+
+    class FakeEntitiesAPI:
+        async def list(self, limit=500, cursor=None):
+            return SimpleNamespace(
+                items=[SimpleNamespace(id="company:amt", name="AMT", type="Company", aliases=[])],
+                next_cursor=None,
+            )
+
+    class FakeStore:
+        async def match_nodes(self, ns, label, limit=1000, id_gt=None):
+            return []
+
+    class BrokenGraph:
+        namespace = "test_ns"
+        entities = FakeEntitiesAPI()
+        store = FakeStore()
+
+        async def neighbors(self, *a, **kw):
+            raise ConnectionError("HydraDB unreachable")
+
+        async def find_path(self, *a, **kw):
+            raise ConnectionError("HydraDB unreachable")
+
+    embedder = LocalSentenceEmbedder("stub-model", encoder=StubEncoder())
+    ret = FilingGraphRetriever(BrokenGraph(), chunks, embedder)
+
+    with pytest.raises(RuntimeError, match="neighbors"):
+        asyncio.run(ret.retrieve("AMT credit facility", graph_mode="full", strict_graph_errors=True))
+
+    degraded_out = asyncio.run(ret.retrieve("AMT credit facility", graph_mode="full", strict_graph_errors=False))
+    assert degraded_out.degraded is True
+    assert any("neighbors" in err for err in degraded_out.graph_errors)
+
+
+def test_api_query_abstains_without_calling_llm_when_unanswerable():
+    import asyncio
+    from types import SimpleNamespace
+    from filinggraph import api
+    from filinggraph.graph_store import GraphRetrievalOutput
+
+    called = {"qa": 0}
+
+    class FakeRetriever:
+        async def retrieve(self, *args, **kwargs):
+            return GraphRetrievalOutput(
+                chunks=[],
+                chunk_scores=[],
+                context="",
+                graph_edges=[],
+                connecting_paths=[],
+                superseded_edges=[],
+                seed_entities=[],
+                answerability={"verdict": "unanswerable", "missing": ["entity:unknown"], "connected": False},
+                retrieval_s=0.01,
+            )
+
+    class FakeLLM:
+        async def answer_question(self, *args, **kwargs):
+            called["qa"] += 1
+            raise AssertionError("QA LLM must NOT be called when unanswerable")
+
+    api.app.state.cfg = SimpleNamespace(top_k_chunks=6, max_context_chars=30000)
+    api.app.state.retriever = FakeRetriever()
+    api.app.state.qa_llm = FakeLLM()
+
+    resp = asyncio.run(api.query(api.QueryRequest(question="Unrelated query with no evidence", as_of="2020-12-31")))
+    assert resp["abstained"] is True
+    assert resp["cost_usd"] == 0.0
+    assert called["qa"] == 0
+    assert "Insufficient verified SEC 10-K evidence" in resp["answer"]
+
+
+def test_llm_client_records_wall_time_attempts_and_cost_source():
+    import asyncio
+    import httpx
+    from filinggraph.llm import OpenAICompatClient
+
+    calls = {"n": 0}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(503, text="temporary upstream error")
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "Verified answer"}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 25, "cost": 0.00042},
+            },
+        )
+
+    async def _run():
+        client = OpenAICompatClient(
+            base_url="https://example.test/v1",
+            api_key="k",
+            model="m",
+            price_in_per_m=0.5,
+            price_out_per_m=1.5,
+            max_retries=3,
+        )
+        await client.aclose()
+        client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://example.test/v1")
+        try:
+            return await client.complete(system="s", user="u")
+        finally:
+            await client.aclose()
+
+    res = asyncio.run(_run())
+    assert res.attempts == 2
+    assert res.cost_source == "provider"
+    assert res.cost_usd == pytest.approx(0.00042)
+    assert res.latency_s >= 1.5  # includes retry backoff wall-clock time
+
+
 # ---------- report rendering ----------
 
 def test_report_generates_md_and_png(tmp_path):
     from filinggraph.report import render_chart, render_markdown
 
-    payload = json.loads(Path("results/baseline_60.json").read_text())
+    payload = json.loads(Path("results/eval_results.json").read_text())
     md = render_markdown(payload)
     assert "Strict Acc" in md and "vector_rag" in md and "cross_company" in md
-    # Overall table: 15-column header with matching 15-cell separator
     for line in md.splitlines():
         if line.startswith("| Arm | N |"):
             assert line.count("|") - 1 == 15
@@ -252,3 +498,87 @@ def test_api_routes_registered():
     paths = {r.path for r in app.routes}
     for p in ("/api/health", "/api/presets", "/api/query", "/api/timeline", "/api/benchmark", "/api/chunk/{chunk_uid:path}"):
         assert p in paths, f"missing route {p}"
+
+
+def test_api_timeline_returns_changed_target_chains():
+    import asyncio
+    from types import SimpleNamespace
+    from filinggraph import api
+    from filinggraph.graph_store import GraphPathEdge
+
+    class FakeGraph:
+        async def neighbors(self, eid, **kwargs):
+            return SimpleNamespace(
+                neighbors=[SimpleNamespace(entity=SimpleNamespace(id="financialinstrument:fac"))]
+            )
+
+    class FakeRetriever:
+        _entities_by_id = {
+            "company:amt": SimpleNamespace(id="company:amt", name="AMT", type="Company", aliases=[]),
+            "financialinstrument:fac": SimpleNamespace(id="financialinstrument:fac", name="2021 Credit Facility", type="FinancialInstrument", aliases=[]),
+        }
+
+        async def load_catalog(self):
+            return None
+
+        async def get_temporal_history(self, entity_ids, rel_types=None, as_of=None):
+            return [
+                {
+                    "from_id": "financialinstrument:fac",
+                    "from_name": "2021 Credit Facility",
+                    "relation_type": "MATURES_ON",
+                    "current_to_name": "July 1, 2026",
+                    "version_count": 2,
+                    "has_superseded": True,
+                    "changed_target": True,
+                    "versions": [
+                        GraphPathEdge(
+                            from_id="financialinstrument:fac",
+                            from_name="2021 Credit Facility",
+                            relation_type="MATURES_ON",
+                            to_id="termvalue:2025",
+                            to_name="June 30, 2025",
+                            event_time="2022-12-31",
+                            invalidated_at="2023-12-31",
+                            is_current=False,
+                            relation_id="rel:1",
+                            source_uids=["AMT_10k_2022.pdf::page_49::chunk_1"],
+                        ),
+                        GraphPathEdge(
+                            from_id="financialinstrument:fac",
+                            from_name="2021 Credit Facility",
+                            relation_type="MATURES_ON",
+                            to_id="termvalue:2026",
+                            to_name="July 1, 2026",
+                            event_time="2023-12-31",
+                            invalidated_at=None,
+                            is_current=True,
+                            relation_id="rel:2",
+                            source_uids=["AMT_10k_2023.pdf::page_52::chunk_1"],
+                        ),
+                    ],
+                }
+            ]
+
+    api.app.state.graph = FakeGraph()
+    api.app.state.retriever = FakeRetriever()
+    resp = asyncio.run(api.timeline(entity="AMT"))
+    assert resp["entity"] == "company:amt"
+    assert resp["superseded_chains"] == 1
+    assert resp["changed_target_chains"] == 1
+    assert resp["timeline"][0]["versions"][0]["source_uids"] == ["AMT_10k_2022.pdf::page_49::chunk_1"]
+
+
+def test_api_chunk_endpoint_found_and_404():
+    import asyncio
+    from fastapi import HTTPException
+    from filinggraph import api
+
+    c = _chunk("AMT_10k_2023.pdf::page_52::chunk_1", "Facility text here")
+    api.app.state.chunks = [c]
+    got = asyncio.run(api.chunk_detail(c.chunk_uid))
+    assert got["chunk_uid"] == c.chunk_uid
+    assert got["text"] == "Facility text here"
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(api.chunk_detail("nonexistent::page_1::chunk_1"))
+    assert exc.value.status_code == 404
