@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+import copy
 import json
+import math
+import re
 import time
+from collections import OrderedDict, defaultdict, deque
 from contextlib import asynccontextmanager
+from datetime import date
 from pathlib import Path
 from typing import Any
 
 import os
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 from sentence_transformers import SentenceTransformer
 
 from .config import DATA_DIR, RESULTS_DIR, ROOT_DIR, Settings, load_settings
@@ -27,9 +32,159 @@ TEMPORAL_REL_TYPES = ("MATURES_ON", "HAS_CAPACITY", "RENAMED_TO", "HAS_REDEMPTIO
 
 
 class QueryRequest(BaseModel):
-    question: str
-    as_of: str | None = None
+    question: str = Field(..., min_length=1, max_length=600)
+    as_of: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     compare_vector: bool = False
+
+    @field_validator("question")
+    @classmethod
+    def _strip_question(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("question must not be blank")
+        return v
+
+    @field_validator("as_of", mode="before")
+    @classmethod
+    def _blank_as_of(cls, v: Any) -> Any:
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v
+
+    @field_validator("as_of")
+    @classmethod
+    def _valid_as_of_date(cls, v: str | None) -> str | None:
+        if v is not None:
+            date.fromisoformat(v)
+        return v
+
+
+RATE_LIMIT_DETAIL = "Rate limit exceeded — please wait a moment before running another live query."
+
+
+class QueryResponseCache:
+    """OrderedDict LRU + TTL cache for POST /api/query payloads (pure stdlib)."""
+
+    def __init__(self, max_entries: int = 256, ttl_s: float = 21600.0):
+        self.max_entries = max_entries
+        self.ttl_s = ttl_s
+        self._data: OrderedDict[tuple[str, str, bool], tuple[float, dict[str, Any]]] = OrderedDict()
+
+    @staticmethod
+    def key_for(req: QueryRequest) -> tuple[str, str, bool]:
+        return (re.sub(r"\s+", " ", req.question.strip().lower()), req.as_of or "", bool(req.compare_vector))
+
+    def get(self, key: tuple[str, str, bool]) -> dict[str, Any] | None:
+        item = self._data.get(key)
+        if item is None:
+            return None
+        ts, payload = item
+        if time.monotonic() - ts > self.ttl_s:
+            del self._data[key]
+            return None
+        self._data.move_to_end(key)
+        out = copy.deepcopy(payload)
+        out["cached"] = True
+        return out
+
+    def put(self, key: tuple[str, str, bool], payload: dict[str, Any]) -> None:
+        if payload.get("degraded"):
+            return
+        stored = copy.deepcopy(payload)
+        stored["cached"] = False
+        self._data[key] = (time.monotonic(), stored)
+        self._data.move_to_end(key)
+        while len(self._data) > self.max_entries:
+            self._data.popitem(last=False)
+
+
+class SlidingWindowLimiter:
+    """Per-client-IP sliding-window limiter (pure stdlib, time.monotonic)."""
+
+    def __init__(self, total_per_minute: int = 60, llm_per_minute: int = 12, llm_per_hour: int = 60):
+        self.total_per_minute = total_per_minute
+        self.llm_per_minute = llm_per_minute
+        self.llm_per_hour = llm_per_hour
+        self._buckets: dict[str, deque[float]] = defaultdict(deque)
+
+    def _check_only(self, bucket: str, ip: str, limit: int, window_s: float, now: float) -> int:
+        if limit <= 0:
+            return 0
+        hits = self._buckets[f"{bucket}:{ip}"]
+        while hits and now - hits[0] >= window_s:
+            hits.popleft()
+        if len(hits) >= limit:
+            return max(1, int(math.ceil(window_s - (now - hits[0]))))
+        return 0
+
+    def _record(self, bucket: str, ip: str, limit: int, now: float) -> None:
+        if limit > 0:
+            self._buckets[f"{bucket}:{ip}"].append(now)
+
+    def check_total(self, ip: str) -> int:
+        now = time.monotonic()
+        ra = self._check_only("total", ip, self.total_per_minute, 60.0, now)
+        if ra:
+            return ra
+        self._record("total", ip, self.total_per_minute, now)
+        return 0
+
+    def check_llm(self, ip: str) -> int:
+        now = time.monotonic()
+        ra_min = self._check_only("llm_min", ip, self.llm_per_minute, 60.0, now)
+        ra_hour = self._check_only("llm_hour", ip, self.llm_per_hour, 3600.0, now)
+        if ra_min or ra_hour:
+            return max(ra_min, ra_hour)
+        self._record("llm_min", ip, self.llm_per_minute, now)
+        self._record("llm_hour", ip, self.llm_per_hour, now)
+        return 0
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, "").strip() or default)
+    except ValueError:
+        return default
+
+
+def _query_cache() -> QueryResponseCache:
+    cache = getattr(app.state, "query_cache", None)
+    if cache is None:
+        cache = QueryResponseCache(
+            max_entries=_env_int("FILINGGRAPH_CACHE_MAX", 256),
+            ttl_s=float(_env_int("FILINGGRAPH_CACHE_TTL_S", 21600)),
+        )
+        app.state.query_cache = cache
+    return cache
+
+
+def _rate_limiter() -> SlidingWindowLimiter:
+    limiter = getattr(app.state, "rate_limiter", None)
+    if limiter is None:
+        limiter = SlidingWindowLimiter(
+            total_per_minute=_env_int("FILINGGRAPH_TOTAL_RATE_LIMIT_PER_MIN", 60),
+            llm_per_minute=_env_int("FILINGGRAPH_RATE_LIMIT_PER_MIN", 12),
+            llm_per_hour=_env_int("FILINGGRAPH_RATE_LIMIT_PER_HOUR", 60),
+        )
+        app.state.rate_limiter = limiter
+    return limiter
+
+
+def _client_ip(request: Request | None) -> str:
+    if request is None:
+        return "unknown"
+    xff = request.headers.get("x-forwarded-for")
+    if xff:
+        return xff.split(",", 1)[0].strip() or "unknown"
+    return request.client.host if request.client else "unknown"
+
+
+def _raise_rate_limited(retry_after: int) -> None:
+    raise HTTPException(
+        status_code=429,
+        detail=RATE_LIMIT_DETAIL,
+        headers={"Retry-After": str(retry_after)},
+    )
 
 
 def _tickers_of(q: BenchmarkQuestion) -> list[str]:
@@ -115,6 +270,15 @@ async def lifespan(app: FastAPI):
     app.state.qa_llm = qa_llm
     app.state.graph = graph
     app.state.retriever = retriever
+    app.state.query_cache = QueryResponseCache(
+        max_entries=_env_int("FILINGGRAPH_CACHE_MAX", 256),
+        ttl_s=float(_env_int("FILINGGRAPH_CACHE_TTL_S", 21600)),
+    )
+    app.state.rate_limiter = SlidingWindowLimiter(
+        total_per_minute=_env_int("FILINGGRAPH_TOTAL_RATE_LIMIT_PER_MIN", 60),
+        llm_per_minute=_env_int("FILINGGRAPH_RATE_LIMIT_PER_MIN", 12),
+        llm_per_hour=_env_int("FILINGGRAPH_RATE_LIMIT_PER_HOUR", 60),
+    )
 
     yield
 
@@ -123,11 +287,22 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="FilingGraph", lifespan=lifespan)
+
+_cors_origins = ["http://localhost", "http://127.0.0.1"]
+_cors_origins += [
+    o.strip()
+    for o in os.environ.get("FILINGGRAPH_CORS_ORIGINS", "").split(",")
+    if o.strip()
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost", "http://localhost:*", "http://127.0.0.1", "http://127.0.0.1:*"],
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
-    allow_credentials=True,
+    allow_origins=_cors_origins,
+    allow_origin_regex=(
+        r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+        r"|^https://[a-zA-Z0-9-]+\.vercel\.app$"
+        r"|^https://filinggraph\.158-180-57-167\.sslip\.io$"
+    ),
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -198,10 +373,26 @@ async def presets() -> dict[str, Any]:
 
 
 @app.post("/api/query")
-async def query(req: QueryRequest) -> dict[str, Any]:
+async def query(req: QueryRequest, request: Request = None) -> dict[str, Any]:
     cfg: Settings = app.state.cfg
     retriever: FilingGraphRetriever = app.state.retriever
     qa_llm: OpenAICompatClient = app.state.qa_llm
+
+    ip = _client_ip(request)
+    limiter = _rate_limiter()
+    ra = limiter.check_total(ip)
+    if ra:
+        _raise_rate_limited(ra)
+
+    cache = _query_cache()
+    cache_key = QueryResponseCache.key_for(req)
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    ra = limiter.check_llm(ip)
+    if ra:
+        _raise_rate_limited(ra)
 
     t0 = time.perf_counter()
     ret = await retriever.retrieve(
@@ -254,7 +445,8 @@ async def query(req: QueryRequest) -> dict[str, Any]:
             "completion_tokens": vres.completion_tokens,
         }
 
-    return {
+    payload = {
+        "cached": False,
         "question": req.question,
         "as_of": req.as_of,
         "answer": answer_text,
@@ -279,6 +471,8 @@ async def query(req: QueryRequest) -> dict[str, Any]:
         "seed_entities": ret.seed_entities,
         "vector_comparison": vector_comparison,
     }
+    cache.put(cache_key, payload)
+    return payload
 
 
 @app.get("/api/chunk/{chunk_uid:path}")

@@ -3,14 +3,27 @@
 (function () {
   "use strict";
 
-  const API = "";
-
-  const LIVE = location.port === "8050" || new URLSearchParams(location.search).has("api");
+  const params = new URLSearchParams(location.search);
+  const API = (params.get("api") || window.FILINGGRAPH_API_BASE || "").replace(/\/+$/, "");
+  const isLocalStaticPreview =
+    (location.hostname === "127.0.0.1" || location.hostname === "localhost") &&
+    location.port !== "8050" &&
+    !params.has("api") &&
+    !window.FILINGGRAPH_API_BASE;
+  const LIVE = !isLocalStaticPreview && location.protocol !== "file:";
 
   async function api(path, opts) {
     if (!LIVE) throw new Error("static page");
     const r = await fetch(API + path, opts);
-    if (!r.ok) throw new Error(path + " -> " + r.status);
+    if (!r.ok) {
+      const err = new Error(path + " -> " + r.status);
+      err.status = r.status;
+      try {
+        const body = await r.json();
+        if (body && body.detail) err.detail = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail);
+      } catch (_) { /* non-JSON error body */ }
+      throw err;
+    }
     return r.json();
   }
 
@@ -151,7 +164,11 @@
       });
     } catch (err) {
       if (mySeq !== querySeq) return;
-      dAnswer.innerHTML = `<span style="color:var(--p-muted)">API offline — start the backend with <code>make serve</code> (static dossier shown above). ${esc(err.message)}</span>`;
+      if (err.status === 429) {
+        dAnswer.innerHTML = `<span style="color:var(--p-muted)">${esc(err.detail || "Rate limit exceeded — please wait a moment.")}</span>`;
+      } else {
+        dAnswer.innerHTML = `<span style="color:var(--p-muted)">API offline — start the backend with <code>make serve</code> (static dossier shown above). ${esc(err.message)}</span>`;
+      }
       dPaths.innerHTML = '<div class="path-row"><span class="rel">No graph paths — query did not run.</span></div>';
       dTimeline.innerHTML = '<div class="fy-row"><span class="rel" style="color:var(--p-muted)">No superseded relations detected for this query.</span></div>';
       parent.querySelectorAll(".excerpt").forEach((n) => n.remove());

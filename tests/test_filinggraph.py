@@ -582,3 +582,185 @@ def test_api_chunk_endpoint_found_and_404():
     with pytest.raises(HTTPException) as exc:
         asyncio.run(api.chunk_detail("nonexistent::page_1::chunk_1"))
     assert exc.value.status_code == 404
+
+
+# ---------- api cache / rate limit / validation ----------
+
+
+def test_query_request_validation():
+    from filinggraph import api
+
+    req = api.QueryRequest(question="  What is AMT's leverage?  ")
+    assert req.question == "What is AMT's leverage?"
+    assert req.as_of is None
+
+    assert api.QueryRequest(question="q", as_of="").as_of is None
+    assert api.QueryRequest(question="q", as_of="   ").as_of is None
+    assert api.QueryRequest(question="q", as_of="2024-01-31").as_of == "2024-01-31"
+
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        api.QueryRequest(question="x" * 601)
+    with pytest.raises(ValidationError):
+        api.QueryRequest(question="   ")
+    with pytest.raises(ValidationError):
+        api.QueryRequest(question="q", as_of="01/31/2024")
+    with pytest.raises(ValidationError):
+        api.QueryRequest(question="q", as_of="2024-1-1")
+    with pytest.raises(ValidationError):
+        api.QueryRequest(question="q", as_of="2024-13-99")
+
+
+def test_query_response_cache_hit_miss_normalization_ttl_lru_and_degraded():
+    from filinggraph import api
+
+    cache = api.QueryResponseCache(max_entries=2, ttl_s=21600.0)
+    req = api.QueryRequest(question="  What   IS amt's   Leverage? ", as_of="2024-01-31")
+    key = api.QueryResponseCache.key_for(req)
+    assert key == ("what is amt's leverage?", "2024-01-31", False)
+
+    payload = {"answer": "x", "degraded": False}
+    cache.put(key, payload)
+    hit = cache.get(key)
+    assert hit is not None and hit["cached"] is True and hit["answer"] == "x"
+    # stored payload keeps cached=False; mutation of returned copy does not leak
+    hit["answer"] = "mutated"
+    assert cache.get(key)["answer"] == "x"
+
+    miss_key = api.QueryResponseCache.key_for(api.QueryRequest(question="other"))
+    assert cache.get(miss_key) is None
+
+    # degraded payloads are never stored
+    cache.put(miss_key, {"answer": "bad", "degraded": True})
+    assert cache.get(miss_key) is None
+
+    # LRU eviction at max_entries=2
+    k1 = api.QueryResponseCache.key_for(api.QueryRequest(question="a"))
+    k2 = api.QueryResponseCache.key_for(api.QueryRequest(question="b"))
+    k3 = api.QueryResponseCache.key_for(api.QueryRequest(question="c"))
+    cache.put(k1, {"answer": "1"})
+    cache.put(k2, {"answer": "2"})
+    cache.put(k3, {"answer": "3"})  # evicts least-recently-used
+    assert len(cache._data) == 2
+    evicted = [k for k in (k1, k2) if cache.get(k) is None]
+    assert len(evicted) == 1
+    assert cache.get(k3) is not None
+
+    # TTL expiry
+    fast = api.QueryResponseCache(ttl_s=0.0)
+    fast.put(key, {"answer": "x"})
+    assert fast.get(key) is None
+
+
+def _stub_api_state(llm_calls, degraded=False):
+    from types import SimpleNamespace
+    from filinggraph import api
+    from filinggraph.graph_store import GraphRetrievalOutput
+
+    class FakeRetriever:
+        async def retrieve(self, *args, **kwargs):
+            return GraphRetrievalOutput(
+                chunks=[_chunk("AMT_10k_2024.pdf::page_1::chunk_1", "chunk text")],
+                chunk_scores=[0.9],
+                context="ctx",
+                graph_edges=[],
+                connecting_paths=[],
+                superseded_edges=[],
+                seed_entities=[],
+                answerability={"verdict": "answerable", "missing": [], "connected": True},
+                retrieval_s=0.01,
+                degraded=degraded,
+                graph_errors=["boom"] if degraded else [],
+            )
+
+    class FakeLLM:
+        async def answer_question(self, *args, **kwargs):
+            llm_calls["qa"] += 1
+            return SimpleNamespace(
+                content="Stub answer",
+                cost_usd=0.001,
+                prompt_tokens=10,
+                completion_tokens=5,
+                cost_source="pricing",
+            )
+
+    api.app.state.cfg = SimpleNamespace(top_k_chunks=6, max_context_chars=30000)
+    api.app.state.retriever = FakeRetriever()
+    api.app.state.qa_llm = FakeLLM()
+
+
+def test_api_query_rate_limit_429_and_cached_hit_skips_llm_quota():
+    import asyncio
+    from fastapi import HTTPException
+    from filinggraph import api
+
+    llm_calls = {"qa": 0}
+    _stub_api_state(llm_calls)
+    api.app.state.query_cache = api.QueryResponseCache()
+    api.app.state.rate_limiter = api.SlidingWindowLimiter(
+        total_per_minute=100, llm_per_minute=1, llm_per_hour=100
+    )
+
+    q1 = api.QueryRequest(question="What is AMT total debt?")
+    r1 = asyncio.run(api.query(q1))
+    assert r1["cached"] is False
+    assert llm_calls["qa"] == 1
+
+    # cached repeat does not consume the uncached LLM quota
+    r2 = asyncio.run(api.query(api.QueryRequest(question=" what   is AMT   total debt? ")))
+    assert r2["cached"] is True
+    assert llm_calls["qa"] == 1
+
+    # a fresh uncached question exceeds llm_per_minute=1 -> 429 + Retry-After
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(api.query(api.QueryRequest(question="What is SPG occupancy?")))
+    assert exc.value.status_code == 429
+    assert exc.value.headers["Retry-After"]
+    assert "Rate limit exceeded" in exc.value.detail
+    assert llm_calls["qa"] == 1
+
+
+def test_api_query_total_rate_limit_429():
+    import asyncio
+    from fastapi import HTTPException
+    from filinggraph import api
+
+    llm_calls = {"qa": 0}
+    _stub_api_state(llm_calls)
+    api.app.state.query_cache = api.QueryResponseCache()
+    api.app.state.rate_limiter = api.SlidingWindowLimiter(
+        total_per_minute=1, llm_per_minute=100, llm_per_hour=100
+    )
+    asyncio.run(api.query(api.QueryRequest(question="first question")))
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(api.query(api.QueryRequest(question="first question")))
+    assert exc.value.status_code == 429
+
+
+def test_api_query_degraded_not_cached():
+    import asyncio
+    from filinggraph import api
+
+    llm_calls = {"qa": 0}
+    _stub_api_state(llm_calls, degraded=True)
+    api.app.state.query_cache = api.QueryResponseCache()
+    api.app.state.rate_limiter = api.SlidingWindowLimiter()
+    r = asyncio.run(api.query(api.QueryRequest(question="degraded run")))
+    assert r["degraded"] is True
+    key = api.QueryResponseCache.key_for(api.QueryRequest(question="degraded run"))
+    assert api.app.state.query_cache.get(key) is None
+
+
+def test_vercel_json_structure():
+    import json as _json
+    from filinggraph.config import ROOT_DIR
+
+    cfg = _json.loads((ROOT_DIR / "vercel.json").read_text(encoding="utf-8"))
+    assert cfg["outputDirectory"] == "web"
+    rw = cfg["rewrites"]
+    assert any(
+        r["source"] == "/api/:path*"
+        and r["destination"] == "https://filinggraph.158-180-57-167.sslip.io/api/:path*"
+        for r in rw
+    )
