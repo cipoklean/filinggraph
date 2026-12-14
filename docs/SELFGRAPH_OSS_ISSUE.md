@@ -88,4 +88,7 @@ Verified against `main` at commit `4345e904` (2026-12-13) and installed `selfgra
 2. Preserve `hubs` across `bfs`, `dfs`, and `ppr` (`retrieve()` at `retrieval.py:1913-1926` uses `hubs` for context hub annotations in `_assemble` and `RetrievalResult.hubs`, while `check_answerable()` at `retrieval.py:2701` discards `hubs`), using a bounded degree probe (`limit=HUB_DEGREE`) on `missing` rather than paginating all outgoing edges of every frontier hub.
 3. Add regression guard tests in both Python and TypeScript suites asserting `match_edges` row count stays `O(|induced edges| + |missing| * HUB_DEGREE)` rather than `O(hub_degree)` while preserving exact `RetrievalResult.hubs` and hub context annotations across `bfs`, `dfs`, and `ppr`.
 
-Happy to open the PR for both SDKs once `/approved`.
+### Upstream status
+
+- **Issue:** https://github.com/hydra-db/selfgraph/issues/1407 (`/approved` by maintainers)
+- **Pull Request:** https://github.com/hydra-db/selfgraph/pull/1453 (`Closes #1407`, Python + TypeScript parity, 75/75 CI checks green)

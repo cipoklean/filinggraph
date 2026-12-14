@@ -4,10 +4,11 @@
 
 > Dense vector RAG finds one plausible passage and drops the second hop — failing 95% of cross-company and 90% of cross-year SEC 10-K questions on the official FinMultiHopQA test split. FilingGraph turns raw SEC 10-K filings (FY2022–FY2024) into a versioned HydraDB knowledge graph via SelfGraph, answering every question with its traversed HydraDB paths, changed-target temporal diffs, clickable filing page citations, and a matched non-graph ablation proving what the graph itself contributes.
 
+- **Live Demo:** https://filinggraph.vercel.app/ (live HydraDB v0.5.0 + SelfGraph backend, `as_of` point-in-time queries, temporal timeline diffs, and 4-arm benchmark explorer)
 - **Track:** Prove It — the HydraDB Hackathon (Finance: SEC 10-K filing analysis, company and risk links)
 - **4-Arm Official Benchmark (`make eval`, N=60 stratified, seed=42):** **48.3% strict accuracy / 43.3% all-hops recall** vs **16.7% / 11.7% Fair Vector RAG** (**+31.7 pts**, 95% CI `[+20.0%, +45.0%]`, 28 soft wins / 2 losses) and **26.7% / 16.7% Hybrid BM25+Dense RAG** (**+21.7 pts**, 95% CI `[+10.0%, +35.0%]`, 20 soft wins / 3 losses) on the same 410 SEC 10-K excerpts, same QA LLM (`DeepSeek-V4.1-Flash`), and independent cross-family judge (`z-ai/glm-5.3`).
 - **Matched Non-Graph Control (`graph_mode="none"`):** Isolating HydraDB + SelfGraph on top of identical dense+BM25+company/year metadata+quotas yields a **+6.7 pt all-hops recall gain on N=60** (`43.3% vs 36.7%`, winning every topology) and a **statistically significant +3.2 pt all-hops recall gain across all 371 official Real Estate test questions** (`155/371 = 41.8%` vs `143/371 = 38.5%`, 23 wins / 11 losses, 95% CI `[+0.3%, +6.5%]`; **+9.5 pts** on `intra_doc` footnotes).
-- **Docs:** [Benchmark Report](results/eval_report.md) · [Go-to-Market Memo](docs/GTM.md) · [X Article](docs/X_ARTICLE.md) · [SelfGraph OSS Issue (#1407)](https://github.com/hydra-db/selfgraph/issues/1407)
+- **Docs & OSS:** [Benchmark Report](results/eval_report.md) · [Go-to-Market Memo](docs/GTM.md) · [X Article](docs/X_ARTICLE.md) · [SelfGraph Issue #1407](https://github.com/hydra-db/selfgraph/issues/1407) · [SelfGraph PR #1453](https://github.com/hydra-db/selfgraph/pull/1453)
 
 ---
 
@@ -86,6 +87,8 @@ Public multi-hop financial QA benchmarks expose two structural blind spots in fl
 ---
 
 ## Try It in 5 Minutes (Judge Walkthrough)
+
+**Instant hosted demo (no setup):** Open **https://filinggraph.vercel.app/** (Vercel frontend proxying to the live HydraDB v0.5.0 + SelfGraph backend). To run and reproduce everything locally:
 
 1. **Create the virtualenv and install:**
    ```bash

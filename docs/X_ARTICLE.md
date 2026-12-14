@@ -87,13 +87,15 @@ All three records below come verbatim from `results/eval_results.json`:
 1. **Changed-target temporal supersession (`event_time` + `contradiction="supersede"`):** Querying HydraDB's edge history grouped by `(from_entity, relation_type)` surfaces **205 changed-target supersession chains** across the 410 filings (e.g., `2021 Multicurrency Credit Facility —[MATURES_ON]→ June 30, 2025 [SUPERSEDED]` replaced by `July 1, 2026 [CURRENT]`), with **157 superseded edges** surfaced during the 60-question run.
 2. **Point-in-time `as_of` snapshots:** Analysts can ask what a facility's maturity or capacity was `as_of=2022-12-31` and read the valid FY2022 relation version without FY2024 edits leaking backward.
 3. **Walked shortest connecting paths (`graph.find_path`):** **229** multi-hop connecting paths walked live across **57/60** questions, each edge citing exact `source_file::page_id::chunk_id` evidence — plus deterministic pre-generation abstention when evidence is missing.
-4. **Upstream SelfGraph + HydraDB OSS performance finding ([hydra-db/selfgraph#1407](https://github.com/hydra-db/selfgraph/issues/1407)):** Profiling our 3,685-entity graph on HydraDB 0.5.0 uncovered that `SelfGraph._traverse()` scans every outgoing edge of reached hub nodes (`company:amt`, `company:spg` — 2,832 rows across 7 skip-paged queries) before discarding 97.4% in `_within()`. Replacing the unbounded scan with a 1-call `from_in=missing, to_in=missing` induced-edge lookup (plus bounded degree probes to preserve `hubs` for `bfs`/`dfs`/`ppr`) returns the exact same 49 edges in 25 rows — **113x fewer rows and 4.0x faster**.
+4. **Upstream SelfGraph + HydraDB OSS fix ([hydra-db/selfgraph#1407](https://github.com/hydra-db/selfgraph/issues/1407) → [PR #1453](https://github.com/hydra-db/selfgraph/pull/1453)):** Profiling our 3,685-entity graph on HydraDB 0.5.0 uncovered that `SelfGraph._traverse()` scans every outgoing edge of reached hub nodes (`company:amt`, `company:spg` — 2,832 rows across 7 skip-paged queries) before discarding 97.4% in `_within()`. After maintainers approved `#1407`, we implemented the full Python + TypeScript fix in **PR #1453** (replacing the unbounded scan with a 1-call `from_in=missing, to_in=missing` induced-edge lookup plus bounded `HUB_DEGREE` probes to preserve `hubs` across `bfs`/`dfs`/`ppr` — **113x fewer rows and 4.0x faster**, with all 75 CI checks green across every backend).
 
 ---
 
-## Reproduce Every Number Yourself
+## Try It Live or Reproduce Every Number Yourself
 
-**Repo:** https://github.com/cipoklean/filinggraph
+- **Live Demo:** https://filinggraph.vercel.app/
+- **Repo:** https://github.com/cipoklean/filinggraph
+- **Upstream SelfGraph PR:** https://github.com/hydra-db/selfgraph/pull/1453
 
 ```bash
 git clone https://github.com/cipoklean/filinggraph.git
