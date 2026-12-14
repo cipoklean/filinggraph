@@ -20,6 +20,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
+from selfgraph.errors import NotFoundError
 from sentence_transformers import SentenceTransformer
 
 from .config import DATA_DIR, RESULTS_DIR, ROOT_DIR, Settings, load_settings
@@ -320,6 +321,14 @@ async def health() -> dict[str, Any]:
     except Exception:
         hydradb_ready = False
 
+    namespace_populated = False
+    if hydradb_ready and getattr(app.state, "graph", None) is not None:
+        try:
+            probe = await app.state.graph.store.match_nodes(cfg.hydradb_namespace, "Entity", limit=1)
+            namespace_populated = bool(probe)
+        except Exception:
+            namespace_populated = False
+
     graph_counts: dict[str, Any] = {}
     retriever: FilingGraphRetriever = app.state.retriever
     summary_path = RESULTS_DIR / "ingest_summary.json"
@@ -339,8 +348,9 @@ async def health() -> dict[str, Any]:
             graph_counts = {}
 
     return {
-        "status": "ok",
+        "status": "ok" if (hydradb_ready and namespace_populated) else "degraded",
         "hydradb_ready": hydradb_ready,
+        "hydradb_namespace_populated": namespace_populated,
         "namespace": cfg.hydradb_namespace,
         "graph_counts": graph_counts,
         "corpus_chunks": len(app.state.chunks),
@@ -495,6 +505,15 @@ async def chunk_detail(chunk_uid: str) -> dict[str, Any]:
 @app.get("/api/timeline")
 async def timeline(entity: str, as_of: str | None = None) -> dict[str, Any]:
     graph = app.state.graph
+    if as_of is not None:
+        as_of = as_of.strip() or None
+    if as_of is not None:
+        try:
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", as_of):
+                raise ValueError("bad format")
+            date.fromisoformat(as_of)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="as_of must be a valid YYYY-MM-DD date") from None
 
     # Resolve entity name/ticker -> canonical entity id via the retriever's catalog
     retriever: FilingGraphRetriever = app.state.retriever
@@ -514,7 +533,10 @@ async def timeline(entity: str, as_of: str | None = None) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=f"entity {entity!r} not found in graph catalog")
 
     # Collect entity + 1-hop related instruments/metrics so company-level queries surface instrument-level supersessions
-    nb = await graph.neighbors(ent_id, depth=1, direction="both", limit=120, as_of=as_of)
+    try:
+        nb = await graph.neighbors(ent_id, depth=1, direction="both", limit=120, as_of=as_of)
+    except NotFoundError:
+        raise HTTPException(status_code=404, detail=f"entity {ent_id!r} not found in graph") from None
     from_ids: list[str] = [ent_id]
     for item in nb.neighbors:
         if item.entity.id not in from_ids:

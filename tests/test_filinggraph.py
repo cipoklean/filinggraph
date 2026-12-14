@@ -764,3 +764,123 @@ def test_vercel_json_structure():
         and r["destination"] == "https://filinggraph.158-180-57-167.sslip.io/api/:path*"
         for r in rw
     )
+
+
+def _timeline_stub_state():
+    from types import SimpleNamespace
+    from filinggraph import api
+
+    class FakeRetriever:
+        _entities_by_id = {
+            "company:amt": SimpleNamespace(
+                id="company:amt", name="AMT", type="Company", aliases={}
+            )
+        }
+
+        async def load_catalog(self):
+            return None
+
+        async def get_temporal_history(self, entity_ids, rel_types=None, as_of=None):
+            return []
+
+    api.app.state.retriever = FakeRetriever()
+
+
+def test_api_timeline_404_when_neighbors_not_found():
+    import asyncio
+    from fastapi import HTTPException
+    from selfgraph.errors import NotFoundError
+    from filinggraph import api
+
+    class FakeGraph:
+        async def neighbors(self, eid, **kwargs):
+            raise NotFoundError("entity", eid)
+
+    _timeline_stub_state()
+    api.app.state.graph = FakeGraph()
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(api.timeline(entity="AMT"))
+    assert exc.value.status_code == 404
+    assert "not found in graph" in exc.value.detail
+
+
+def test_api_timeline_as_of_validation():
+    import asyncio
+    from types import SimpleNamespace
+    from fastapi import HTTPException
+    from filinggraph import api
+
+    class FakeGraph:
+        async def neighbors(self, eid, **kwargs):
+            return SimpleNamespace(neighbors=[])
+
+    _timeline_stub_state()
+    api.app.state.graph = FakeGraph()
+
+    for bad in ("bad", "2024-99-99", "2024-1-1", "31/12/2024"):
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(api.timeline(entity="AMT", as_of=bad))
+        assert exc.value.status_code == 422
+        assert "YYYY-MM-DD" in exc.value.detail
+
+    resp = asyncio.run(api.timeline(entity="AMT", as_of=""))
+    assert resp["as_of"] is None
+    resp = asyncio.run(api.timeline(entity="AMT", as_of="   "))
+    assert resp["as_of"] is None
+    resp = asyncio.run(api.timeline(entity="AMT", as_of="  2024-05-01  "))
+    assert resp["as_of"] == "2024-05-01"
+
+
+def test_api_health_namespace_populated(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from filinggraph import api
+
+    class FakeResp:
+        status_code = 200
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url):
+            return FakeResp()
+
+    monkeypatch.setattr(api.httpx, "AsyncClient", FakeClient)
+
+    class FakeStore:
+        def __init__(self, rows):
+            self.rows = rows
+
+        async def match_nodes(self, ns, label, limit=1):
+            return self.rows
+
+    api.app.state.cfg = SimpleNamespace(
+        hydradb_namespace="test_ns", llm_model="m", judge_model="j"
+    )
+    api.app.state.retriever = SimpleNamespace(
+        _catalog_loaded=True, _entities_by_id={}, _source_by_sv={}
+    )
+    api.app.state.chunks = []
+
+    api.app.state.graph = SimpleNamespace(store=FakeStore([{"id": "entity:x"}]))
+    resp = asyncio.run(api.health())
+    assert resp["status"] == "ok"
+    assert resp["hydradb_ready"] is True
+    assert resp["hydradb_namespace_populated"] is True
+
+    api.app.state.graph = SimpleNamespace(store=FakeStore([]))
+    resp = asyncio.run(api.health())
+    assert resp["status"] == "degraded"
+    assert resp["hydradb_namespace_populated"] is False
+
+    api.app.state.graph = None
+    resp = asyncio.run(api.health())
+    assert resp["status"] == "degraded"
+    assert resp["hydradb_namespace_populated"] is False
