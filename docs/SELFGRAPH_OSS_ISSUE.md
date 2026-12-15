@@ -1,6 +1,6 @@
 # Upstream SelfGraph + HydraDB OSS Contributions
 
-During FilingGraph's build and profiling against live HydraDB v0.5.0, we discovered, reproduced, and shipped upstream fixes to **`hydra-db/selfgraph`** (Python + TypeScript parity).
+During FilingGraph's build and profiling against live HydraDB v0.5.0, we discovered, reproduced, and shipped upstream fixes to **`hydra-db/selfgraph`** (Python + TypeScript parity) and filed root-cause engine bug reports in **`hydra-db/hydradb`**.
 
 ---
 
@@ -77,15 +77,27 @@ asyncio.run(main())
 
 ---
 
-## 2. Additional Upstream SelfGraph + HydraDB Contributions
+## 2. Full `hydra-db/selfgraph` PR Tracker (Python + TypeScript Parity)
 
-Continuing from live profiling on HydraDB v0.5.0, we also shipped additional HydraDB-specific fixes to `hydra-db/selfgraph`:
+Continuing from live profiling and stress-testing on HydraDB v0.5.0, we shipped seven HydraDB-focused PRs to `hydra-db/selfgraph`:
 
 | PR | Issue | Scope (Python + TypeScript) | Status |
 |---|---|---|---|
 | [PR #1453](https://github.com/hydra-db/selfgraph/pull/1453) | [#1407](https://github.com/hydra-db/selfgraph/issues/1407) | Bounded boundary-hub degree probe & induced-edge lookup in `_traverse` | **MERGED** (`620f4498`) |
-| [PR #1500](https://github.com/hydra-db/selfgraph/pull/1500) | [#1478](https://github.com/hydra-db/selfgraph/issues/1478) | Early-return empty-list filters (`any_of={"id": []}`, `from_in=[]`, `to_in=[]`) avoiding HydraDB `query_failed` crashes | **MERGED** |
-| [PR #1485](https://github.com/hydra-db/selfgraph/pull/1485) | [#1405](https://github.com/hydra-db/selfgraph/issues/1405) | Wait for local HydraDB node to accept writes before `initialize` returns | OPEN (awaiting re-review) |
-| [PR #1555](https://github.com/hydra-db/selfgraph/pull/1555) | [#1476](https://github.com/hydra-db/selfgraph/issues/1476) | Exact-identity batched `create_edges` unset probes/removes (fixing >1,024-row OOM & false `REMOVE`) | OPEN (awaiting re-review) |
-| [PR #1563](https://github.com/hydra-db/selfgraph/pull/1563) | [#1477](https://github.com/hydra-db/selfgraph/issues/1477) | Unanchored `HydraDBStore.match_edges` seek on `etype` and non-`Entity` `fl` (44x-230x speedup) | OPEN (awaiting review) |
-| [PR #1614](https://github.com/hydra-db/selfgraph/pull/1614) | [#1403](https://github.com/hydra-db/selfgraph/issues/1403) | Add pinned HydraDB 0.5.0 to CI `backends-python` & `backends-typescript` matrices and fix HydraDB tests | OPEN (CI running) |
+| [PR #1500](https://github.com/hydra-db/selfgraph/pull/1500) | [#1478](https://github.com/hydra-db/selfgraph/issues/1478) | Early-return empty-list filters (`any_of={"id": []}`, `from_in=[]`, `to_in=[]`) avoiding HydraDB `query_failed` crashes | **MERGED** (`33e692b8`) |
+| [PR #1485](https://github.com/hydra-db/selfgraph/pull/1485) | [#1405](https://github.com/hydra-db/selfgraph/issues/1405) | Wait for local HydraDB node to accept writes before `initialize` returns | **MERGED** (`c0f88fdc`) |
+| [PR #1555](https://github.com/hydra-db/selfgraph/pull/1555) | [#1476](https://github.com/hydra-db/selfgraph/issues/1476) | Exact-identity batched `create_edges` unset probes/removes (fixing >1,024-row OOM & false `REMOVE`) | **MERGED** (`283afde7`) |
+| [PR #1563](https://github.com/hydra-db/selfgraph/pull/1563) | [#1477](https://github.com/hydra-db/selfgraph/issues/1477) | Unanchored `HydraDBStore.match_edges` seek on `etype` and non-`Entity` `fl` (44x-230x speedup) | **OPEN** (all gates & `review-precheck` passing) |
+| [PR #1650](https://github.com/hydra-db/selfgraph/pull/1650) | [#1643](https://github.com/hydra-db/selfgraph/issues/1643) | **P1** OOM fix: rewrite `count_edges_by_ns` and `count_edge_versions_in_ns` to use labelled endpoints and `_same`/`same` predicates (survives >1,000 parallel edge versions) | **OPEN** (all gates & `review-precheck` passing) |
+| [PR #1651](https://github.com/hydra-db/selfgraph/pull/1651) | [#1633](https://github.com/hydra-db/selfgraph/issues/1633) | Batch & deduplicate HydraDB property `IN` lists inside HydraDB 0.5.0's 512 encoded-key probe cap (`entities_matching`, `_drop_keys`, `delete_nodes`, `match_nodes`) | **OPEN** (all gates & `review-precheck` passing) |
+
+---
+
+## 3. Upstream `hydra-db/hydradb` Engine Bug Reports
+
+Two of the SelfGraph store mitigations above traced directly to root-cause engine bugs in HydraDB v0.5.0 (`src/shard/query.rs` / `src/shard/experimental_cypher.rs`), which we documented with standalone reproducers in `hydra-db/hydradb`:
+
+| Issue | Labels | Root Cause Reported | Status |
+|---|---|---|---|
+| [hydradb#450](https://github.com/hydra-db/hydradb/issues/450) | `bug`, `hot-path` | Property equality probe silently truncates `IN` lists past `512` encoded index keys (integers expand to 2-3 keys, `0` to 4), silently dropping rows and skipping deletes | **OPEN** |
+| [hydradb#451](https://github.com/hydra-db/hydradb/issues/451) | `bug`, `hot-path` | `O(M^2)` time and unbounded memory (OOM) in `WHERE` / inline property equality filters on parallel relationships between one `(src, dst)` pair | **OPEN** |
