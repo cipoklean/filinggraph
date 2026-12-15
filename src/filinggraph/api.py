@@ -370,9 +370,20 @@ async def presets() -> dict[str, Any]:
 
     out: list[dict[str, Any]] = []
     for topo in ("cross_company", "cross_year", "intra_doc"):
-        pool = [q for q in questions if q.topology == topo]
-        pool.sort(key=lambda q: (q.id not in stratified, q.id))
-        for q in pool[:3]:
+        pool2 = sorted(
+            [q for q in questions if q.topology == topo and q.hop_count == 2],
+            key=lambda q: (q.id not in stratified, q.id),
+        )
+        pool3 = sorted(
+            [q for q in questions if q.topology == topo and q.hop_count >= 3],
+            key=lambda q: (q.id not in stratified, q.id),
+        )
+        picked = pool2[:2] + pool3[:1]
+        if len(picked) < 3:
+            seen = {q.id for q in picked}
+            rest = [q for q in pool2 + pool3 if q.id not in seen]
+            picked.extend(rest[: 3 - len(picked)])
+        for q in picked:
             out.append(
                 {
                     "id": q.id,

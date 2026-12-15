@@ -84,33 +84,44 @@ footer.closing { --padt: 150px; }
 .pc-term b { font-weight: 600; }
 
 /* app-frame workbench */
-.app.ui { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); margin-top: var(--s-7); background: var(--u-bg); border: 1px solid var(--u-border); border-radius: var(--u-r); box-shadow: var(--u-shadow); }
+.app.ui { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); margin-top: var(--s-6); background: var(--u-bg); border: 1px solid var(--u-border); border-radius: var(--u-r); box-shadow: var(--u-shadow); overflow: hidden; }
 .app > .app__pane { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
 .app > .app__pane + .app__pane { border-left: 1px solid var(--u-line); }
-.app > .app__pane > .ui-panel { width: 100%; max-width: none; height: 100%; border: 0; border-radius: 0; box-shadow: none; }
+.app > .app__pane > .ui-panel { width: 100%; max-width: none; height: auto; min-height: 100%; border: 0; border-radius: 0; box-shadow: none; overflow: visible; }
+.app > .app__pane--list { overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; scrollbar-gutter: stable; scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--p-muted) 52%, transparent) transparent; }
 .app > .app__pane--list > .ui-panel { margin-left: -2px; width: calc(100% + 2px); padding-left: 2px; box-sizing: border-box; }
-.app > .app__pane--open { overflow: hidden auto; }
-.app > .app__pane--open::after { display: none; }
-.app > .app__pane::after { content: ""; position: absolute; inset: auto 0 0 0; height: 64px; background: linear-gradient(transparent, var(--u-bg)); pointer-events: none; }
-@media (min-width: 1024px) and (max-width: 1279px) { .app.ui { grid-template-columns: minmax(0, 4fr) minmax(0, 8fr); } }
-@media (max-width: 1279px) {
-  .app > .app__pane--open { overflow: hidden; }
+.app > .app__pane--open { overflow: hidden auto; overscroll-behavior: contain; scrollbar-gutter: stable; scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--p-muted) 46%, transparent) transparent; }
+.app > .app__pane--list::-webkit-scrollbar,
+.app > .app__pane--open::-webkit-scrollbar { width: 8px; }
+.app > .app__pane--list::-webkit-scrollbar-track,
+.app > .app__pane--open::-webkit-scrollbar-track { background: transparent; }
+.app > .app__pane--list::-webkit-scrollbar-thumb,
+.app > .app__pane--open::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--p-muted) 52%, transparent); border-radius: 99px; border: 2px solid transparent; background-clip: content-box; }
+.app > .app__pane--list::-webkit-scrollbar-thumb:hover,
+.app > .app__pane--open::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, var(--p-muted) 75%, transparent); border: 2px solid transparent; background-clip: content-box; }
+.app > .app__pane::after { display: none; }
+.app .qpanel-top { position: sticky; top: 0; z-index: 2; background: var(--u-bg); }
+.app .ui-win .ui-win__body { display: block; grid-template-columns: none; min-height: 0; }
+.app .ui-win .ui-win__main { width: 100%; min-width: 0; }
+@media (min-width: 1200px) and (max-height: 760px) {
+  #dossier { --padt: 84px; --padb: 40px; }
+}
+@media (min-width: 1024px) and (max-width: 1279px) {
+  .app.ui { grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); height: min(560px, calc(100svh - 240px)); min-height: 440px; }
 }
 @media (max-width: 1023px) {
   .app.ui { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
-  .app > .app__pane--list { max-height: 252px; }
-  .app > .app__pane--list::after { display: none; }
+  .app > .app__pane--list { height: 270px; max-height: 270px; }
+  .app > .app__pane--open { max-height: 430px; }
   .app .ui-win__side { display: none; }
-  .app .ui-win__body { grid-template-columns: minmax(0, 1fr); }
   .app > .app__pane + .app__pane { border-left: 0; border-top: 1px solid var(--u-line); }
 }
 @media (max-width: 639px) {
   #prove-it .pair-switch__tabs .pair-tab, .pair-tab { min-height: 44px !important; }
   .app.ui { grid-template-rows: auto minmax(0, 1fr); }
-  .app > .app__pane--list { max-height: none; }
-  .app > .app__pane--list::after { display: none; }
-  .app > .app__pane--list .ui-win__body { display: none; }
-  .app > .app__pane + .app__pane { border-top: 0; }
+  .app > .app__pane--list { height: 320px; max-height: 320px; }
+  .app > .app__pane--open { max-height: none; }
+  .app > .app__pane + .app__pane { border-top: 1px solid var(--u-line); }
 }
 
 /* dossier pane internals */
@@ -172,10 +183,28 @@ footer.closing { --padt: 150px; }
 .qform .qform__row { display: flex; gap: 8px; }
 .qform .qform__row select { flex: 1; }
 .qform .btn { font-size: 12px; padding: 8px 14px; min-height: 36px; }
-.q-row__meta { display: flex; gap: 6px; margin-top: 3px; }
-.q-tag { font: 500 9px/1 var(--font-mono); padding: 2px 6px; border-radius: 4px; background: var(--p-surface); color: var(--p-muted); }
-.ui-win__row.is-sel { background: color-mix(in srgb, var(--p-accent) 7%, transparent); }
-.ui-win__row { cursor: pointer; }
+.qfilters { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--u-line); background: var(--u-fill); }
+.qfilter { display: inline-flex; align-items: center; gap: 5px; font: 500 10.5px/1 var(--font-mono); padding: 5px 9px; border-radius: 99px; border: 1px solid var(--u-border); background: var(--u-bg); color: var(--p-ink); cursor: pointer; white-space: nowrap; transition: background-color 160ms ease, color 160ms ease, border-color 160ms ease; }
+.qfilter:hover { border-color: var(--p-accent); color: var(--p-accent); }
+.qfilter__n { color: #454c57; font-size: 10px; }
+.qfilter:hover .qfilter__n { color: var(--p-accent); }
+.qfilter.is-on { background: var(--p-ink); color: var(--p-bg); border-color: var(--p-ink); }
+.qfilter.is-on .qfilter__n { color: #cfd4dc; }
+.app .ui-win .ui-win__row { display: grid; grid-template-columns: 28px minmax(0, 1fr); grid-template-rows: auto auto; align-items: start; gap: 4px 10px; height: auto; min-height: 60px; padding: 10px 14px; cursor: pointer; transition: background-color 160ms ease; }
+.app .ui-win .ui-win__row[hidden] { display: none; }
+.app .ui-win .ui-win__row:hover { background: color-mix(in srgb, var(--p-accent) 4%, transparent); }
+.app .ui-win .ui-win__row:focus-visible { outline: 2px solid var(--p-accent); outline-offset: -2px; }
+.app .ui-win .ui-win__row.is-sel { background: color-mix(in oklab, var(--u-ink) 3%, var(--u-bg)); box-shadow: inset 3px 0 0 var(--p-accent), inset 0 1px 0 var(--u-line); }
+.app .ui-win .ui-win__row .ui-avatar { grid-column: 1; grid-row: 1 / 3; width: 28px; height: 28px; margin-top: 1px; font: 600 11px/1 var(--font-mono); color: #16181f; }
+.app .ui-win .q-row__head { grid-column: 2; grid-row: 1; display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.app .ui-win .ui-win__who { grid-column: auto; grid-row: auto; font-size: 12.5px; font-weight: 600; line-height: 1.3; color: var(--p-ink); }
+.app .ui-win .q-row__meta { display: inline-flex; align-items: center; gap: 5px; margin-top: 0; flex-wrap: wrap; }
+.app .ui-win .ui-win__sub { grid-column: 2; grid-row: 2; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; white-space: normal; font-size: 12px; line-height: 1.4; color: #3d434e; }
+.q-tag { font: 500 10px/1.1 var(--font-mono); padding: 3px 7px; border-radius: 99px; background: var(--p-surface); color: #363c46; white-space: nowrap; }
+.q-tag--cross_company { background: #e3e6fc; color: #1823b8; }
+.q-tag--cross_year { background: #dcf3ec; color: #0e5844; }
+.q-tag--intra_doc { background: #f5ebd6; color: #6e440a; }
+.q-tag--hops { background: var(--p-surface); color: #363c46; }
 
 /* prove-it table + switcher */
 .bt { border: 1px solid rgb(238 240 243 / .14); border-radius: 12px; }
@@ -208,7 +237,6 @@ footer.closing { --padt: 150px; }
   #prove-it { --h: 2; --padb: 96px !important; }
   #prove-it > .wrap { display: flex; flex-direction: column; }
   #prove-it .pair-switch { margin-top: auto; }
-  .ui-win__sub { display: none; }
   .faq__item { padding: 9px 0; }
   .faq__item p { font-size: 12.5px; }
   footer.closing > .wrap { grid-template-rows: auto auto; row-gap: 48px; align-content: start; }
@@ -412,36 +440,43 @@ footer.closing { --padt: 150px; }
       <div class="ui app fill" role="img" aria-label="A two-pane workbench: official FinMultiHopQA questions on the left, a diligence dossier with answer, graph paths, fiscal-year diff and source excerpt on the right" data-ui-pause-host>
         <div class="app__pane app__pane--list">
           <div class="ui ui-panel ui-win" data-ui="window" data-open="Cross-company" data-work="Cross-year" data-done="Intra-doc">
-            <div class="ui-win__bar">
-              <span class="ui-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-              <span class="ui-win__crumb"><b>FilingGraph</b> <i>/</i> <b>FinMultiHopQA test</b></span>
-              <span class="ui-spacer"></span>
-            </div>
-            <form class="qform" id="qform">
-              <input type="text" id="qinput" name="q" placeholder="Ask across the 410 10-K chunks" aria-label="Question">
-              <div class="qform__row">
-                <select id="qasof" aria-label="As-of date">
-                  <option value="">All years</option>
-                  <option value="2022-12-31">as_of 2022-12-31</option>
-                  <option value="2023-12-31">as_of 2023-12-31</option>
-                  <option value="2024-12-31">as_of 2024-12-31</option>
-                </select>
-                <button class="btn btn--primary" type="submit">Run query</button>
+            <div class="qpanel-top">
+              <div class="ui-win__bar">
+                <span class="ui-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                <span class="ui-win__crumb"><b>FilingGraph</b> <i>/</i> <b>FinMultiHopQA test</b></span>
+                <span class="ui-spacer"></span>
               </div>
-            </form>
+              <form class="qform" id="qform">
+                <input type="text" id="qinput" name="q" placeholder="Ask across the 410 10-K chunks" aria-label="Question">
+                <div class="qform__row">
+                  <select id="qasof" aria-label="As-of date">
+                    <option value="">All years</option>
+                    <option value="2022-12-31">as_of 2022-12-31</option>
+                    <option value="2023-12-31">as_of 2023-12-31</option>
+                    <option value="2024-12-31">as_of 2024-12-31</option>
+                  </select>
+                  <button class="btn btn--primary" type="submit">Run query</button>
+                </div>
+              </form>
+              <div class="qfilters" id="qfilters" role="group" aria-label="Filter questions by topology">
+                <button class="qfilter is-on" type="button" data-topo="all" aria-pressed="true">All <span class="qfilter__n">9</span></button>
+                <button class="qfilter" type="button" data-topo="cross_company" aria-pressed="false">cross_company <span class="qfilter__n">3</span></button>
+                <button class="qfilter" type="button" data-topo="cross_year" aria-pressed="false">cross_year <span class="qfilter__n">3</span></button>
+                <button class="qfilter" type="button" data-topo="intra_doc" aria-pressed="false">intra_doc <span class="qfilter__n">3</span></button>
+              </div>
+            </div>
             <div class="ui-win__body">
               <div class="ui-win__main">
                 <ul class="ui-win__rows" id="qlist">
-                  <li class="ui-win__row is-sel" data-row data-q="How has the maturity date and borrowing capacity of the 2021 Multicurrency Credit Facility evolved between 2022 and 2023?"><span class="ui-avatar" data-tone="1">AT</span><span class="ui-win__who">AMT · FY22-23</span><span class="ui-win__sub">How has the maturity date and borrowing capacity of the 2021 Multicurrency Credit Facility evolved between 2022 and 2023?</span><span class="q-row__meta"><span class="q-tag">cross_year</span><span class="q-tag">2 hops</span></span></li>
-                  <li class="ui-win__row" data-row data-q="How does the requirement for Simon Property Group (SPG) to distribute at least 90% of its REIT taxable income influence its financing strategy, and how does this contrast with American Tower Corporation's (AMT) approach to maintaining REIT qualification in light of its substantial leverage and debt service obligations?"><span class="ui-avatar" data-tone="3">AS</span><span class="ui-win__who">AMT vs SPG</span><span class="ui-win__sub">How does SPG's 90% REIT distribution requirement influence its financing strategy, contrasted with AMT's REIT qualification under its debt load?</span><span class="q-row__meta"><span class="q-tag">cross_company</span><span class="q-tag">2 hops</span></span></li>
-                  <li class="ui-win__row" data-row data-q="How does the REIT requirement to distribute at least 90% of taxable income impact both American Tower Corporation and Simon Property Group in terms of liquidity and investment flexibility, based on their respective 2022 10-K disclosures?"><span class="ui-avatar" data-tone="4">AS</span><span class="ui-win__who">AMT vs SPG</span><span class="ui-win__sub">How does the 90% distribution requirement impact AMT and SPG liquidity and investment flexibility per their 2022 10-Ks?</span><span class="q-row__meta"><span class="q-tag">cross_company</span><span class="q-tag">2 hops</span></span></li>
-                  <li class="ui-win__row" data-row data-q="How do the REIT requirements affect both AMT's and SPG's ability to retain earnings for reinvestment, and what are the specific limitations each company faces in terms of asset composition and distribution requirements?"><span class="ui-avatar" data-tone="2">AS</span><span class="ui-win__who">AMT vs SPG</span><span class="ui-win__sub">How do REIT requirements limit AMT's and SPG's earnings retention and asset composition?</span><span class="q-row__meta"><span class="q-tag">cross_company</span><span class="q-tag">2 hops</span></span></li>
-                  <li class="ui-win__row" data-row data-q="How did AMT's financial commitments related to communications sites evolve from 2023 to 2024, particularly in terms of anticipated spending and future obligations?"><span class="ui-avatar" data-tone="5">AT</span><span class="ui-win__who">AMT · FY23-24</span><span class="ui-win__sub">How did AMT's communications-site financial commitments evolve from 2023 to 2024?</span><span class="q-row__meta"><span class="q-tag">cross_year</span><span class="q-tag">2 hops</span></span></li>
-                  <li class="ui-win__row" data-row data-q="How has the role and strategic importance of Master Lease Agreements evolved between 2022 and 2023 in supporting AMT's international growth and tenant relationships?"><span class="ui-avatar" data-tone="1">AT</span><span class="ui-win__who">AMT · FY22-23</span><span class="ui-win__sub">How did Master Lease Agreements evolve between 2022 and 2023 for AMT's international growth?</span><span class="q-row__meta"><span class="q-tag">cross_year</span><span class="q-tag">2 hops</span></span></li>
-                  <li class="ui-win__row" data-row data-q="How has the treatment and disclosure of communications sites in relation to debt obligations evolved between 2023 and 2024?"><span class="ui-avatar" data-tone="4">AT</span><span class="ui-win__who">AMT · FY23-24</span><span class="ui-win__sub">How did disclosure of communications sites relative to debt obligations evolve between 2023 and 2024?</span><span class="q-row__meta"><span class="q-tag">cross_year</span><span class="q-tag">2 hops</span></span></li>
-                  <li class="ui-win__row" data-row data-q="How much total revolving indebtedness was borrowed and repaid under the 2021 Multicurrency Credit Facility during the year ended December 31, 2023, and how does this compare to the facility's total borrowing capacity?"><span class="ui-avatar" data-tone="2">AT</span><span class="ui-win__who">AMT · FY2023</span><span class="ui-win__sub">How much revolving indebtedness was borrowed and repaid under the 2021 Multicurrency Credit Facility in 2023?</span><span class="q-row__meta"><span class="q-tag">intra_doc</span><span class="q-tag">2 hops</span></span></li>
-                  <li class="ui-win__row" data-row data-q="What is the total grant date fair value of the performance-based LTIP units across the 2021 and 2022 LTI Programs, and how does this compare to the time-based restricted stock units granted in those same years?"><span class="ui-avatar" data-tone="3">AT</span><span class="ui-win__who">AMT · FY21-22</span><span class="ui-win__sub">What is the total grant-date fair value of performance-based LTIP units across the 2021 and 2022 LTI Programs?</span><span class="q-row__meta"><span class="q-tag">intra_doc</span><span class="q-tag">2 hops</span></span></li>
-                  <li class="ui-win__row" data-row data-q="What is the maximum potential fair value at grant date of the performance-based LTIP units awarded under the 2023 LTI Program, and why are these units not currently reflected as a material dilutive effect on net income attributable to common stockholders for the year ended December 31, 2023?"><span class="ui-avatar" data-tone="5">AT</span><span class="ui-win__who">AMT · FY2023</span><span class="ui-win__sub">What is the maximum potential grant-date fair value of performance-based LTIP units under the 2023 LTI Program?</span><span class="q-row__meta"><span class="q-tag">intra_doc</span><span class="q-tag">2 hops</span></span></li>
+                  <li class="ui-win__row is-sel" data-row data-topo="cross_company" tabindex="0" data-q="How does the requirement for Simon Property Group (SPG) to distribute at least 90% of its REIT taxable income influence its financing strategy, and how does this contrast with American Tower Corporation's (AMT) approach to maintaining REIT qualification in light of its substantial leverage and debt service obligations?"><span class="ui-avatar" data-tone="4">01</span><span class="q-row__head"><span class="ui-win__who">AMT vs SPG</span><span class="q-row__meta"><span class="q-tag q-tag--cross_company">cross_company</span><span class="q-tag q-tag--hops">2 hops</span></span></span><span class="ui-win__sub">How does the requirement for Simon Property Group (SPG) to distribute at least 90% of its REIT taxable income influence its financing strategy, contrasted with AMT's REIT qualification under its debt load?</span></li>
+                  <li class="ui-win__row" data-row data-topo="cross_company" tabindex="0" data-q="How does the REIT requirement to distribute at least 90% of taxable income impact both American Tower Corporation and Simon Property Group in terms of liquidity and investment flexibility, based on their respective 2022 10-K disclosures?"><span class="ui-avatar" data-tone="4">02</span><span class="q-row__head"><span class="ui-win__who">AMT vs SPG</span><span class="q-row__meta"><span class="q-tag q-tag--cross_company">cross_company</span><span class="q-tag q-tag--hops">2 hops</span></span></span><span class="ui-win__sub">How does the REIT requirement to distribute at least 90% of taxable income impact both AMT and SPG in terms of liquidity and investment flexibility, based on their 2022 10-Ks?</span></li>
+                  <li class="ui-win__row" data-row data-topo="cross_company" tabindex="0" data-q="How does the $4.0 billion increased commitment under AMT's 2021 Credit Facility relate to its financing strategy compared with Simon Property Group's credit facility structure?"><span class="ui-avatar" data-tone="4">03</span><span class="q-row__head"><span class="ui-win__who">AMT vs SPG</span><span class="q-row__meta"><span class="q-tag q-tag--cross_company">cross_company</span><span class="q-tag q-tag--hops">3 hops</span></span></span><span class="ui-win__sub">How does the $4.0 billion increased commitment under AMT's 2021 Credit Facility relate to its financing strategy compared with Simon Property Group?</span></li>
+                  <li class="ui-win__row" data-row data-topo="cross_year" tabindex="0" data-q="How did AMT's financial commitments related to communications sites evolve from 2023 to 2024, particularly in terms of anticipated spending and future obligations?"><span class="ui-avatar" data-tone="3">04</span><span class="q-row__head"><span class="ui-win__who">AMT</span><span class="q-row__meta"><span class="q-tag q-tag--cross_year">cross_year</span><span class="q-tag q-tag--hops">2 hops</span></span></span><span class="ui-win__sub">How did AMT's financial commitments related to communications sites evolve from 2023 to 2024, particularly in terms of anticipated spending and future obligations?</span></li>
+                  <li class="ui-win__row" data-row data-topo="cross_year" tabindex="0" data-q="How has the role and strategic importance of Master Lease Agreements evolved between 2022 and 2023 in supporting AMT's international growth and tenant relationships?"><span class="ui-avatar" data-tone="3">05</span><span class="q-row__head"><span class="ui-win__who">AMT</span><span class="q-row__meta"><span class="q-tag q-tag--cross_year">cross_year</span><span class="q-tag q-tag--hops">2 hops</span></span></span><span class="ui-win__sub">How has the role and strategic importance of Master Lease Agreements evolved between 2022 and 2023 in supporting AMT's international growth and tenant relationships?</span></li>
+                  <li class="ui-win__row" data-row data-topo="cross_year" tabindex="0" data-q="How did AMT's reliance on GTP Acquisition Partners in 2022 constrain its ability to incur new indebtedness across subsequent reporting periods?"><span class="ui-avatar" data-tone="3">06</span><span class="q-row__head"><span class="ui-win__who">AMT</span><span class="q-row__meta"><span class="q-tag q-tag--cross_year">cross_year</span><span class="q-tag q-tag--hops">3 hops</span></span></span><span class="ui-win__sub">How did AMT's reliance on GTP Acquisition Partners in 2022 constrain its ability to incur new indebtedness?</span></li>
+                  <li class="ui-win__row" data-row data-topo="intra_doc" tabindex="0" data-q="What is the maximum potential fair value at grant date of the performance-based LTIP units awarded under the 2023 LTI Program, and why are these units not currently reflected as a material dilutive effect on net income attributable to common stockholders for the year ended December 31, 2023?"><span class="ui-avatar" data-tone="1">07</span><span class="q-row__head"><span class="ui-win__who">SPG</span><span class="q-row__meta"><span class="q-tag q-tag--intra_doc">intra_doc</span><span class="q-tag q-tag--hops">2 hops</span></span></span><span class="ui-win__sub">What is the maximum potential fair value at grant date of the performance-based LTIP units awarded under the 2023 LTI Program?</span></li>
+                  <li class="ui-win__row" data-row data-topo="intra_doc" tabindex="0" data-q="How much total revolving indebtedness was borrowed and repaid under the 2021 Multicurrency Credit Facility during the year ended December 31, 2023, and how does this compare to the facility's total borrowing capacity?"><span class="ui-avatar" data-tone="1">08</span><span class="q-row__head"><span class="ui-win__who">AMT</span><span class="q-row__meta"><span class="q-tag q-tag--intra_doc">intra_doc</span><span class="q-tag q-tag--hops">2 hops</span></span></span><span class="ui-win__sub">How much total revolving indebtedness was borrowed and repaid under the 2021 Multicurrency Credit Facility during the year ended December 31, 2023, and how does this compare to borrowing capacity?</span></li>
+                  <li class="ui-win__row" data-row data-topo="intra_doc" tabindex="0" data-q="How does the fair value of the VIL OCDs issued by VIL in 2023 relate to the impairment charges recorded by AMT?"><span class="ui-avatar" data-tone="1">09</span><span class="q-row__head"><span class="ui-win__who">AMT</span><span class="q-row__meta"><span class="q-tag q-tag--intra_doc">intra_doc</span><span class="q-tag q-tag--hops">3 hops</span></span></span><span class="ui-win__sub">How does the fair value of the VIL OCDs issued by VIL in 2023 relate to the impairment charges recorded?</span></li>
                 </ul>
               </div>
             </div>

@@ -50,11 +50,47 @@
     return r.json();
   }
 
-  /* ---- question list selection ---- */
+  /* ---- question list selection & topology filter ---- */
   const qlist = document.getElementById("qlist");
+  const qfilters = document.getElementById("qfilters");
+  const qscroll = qlist ? (qlist.closest(".app__pane--list") || qlist.closest(".ui-win__body")) : null;
   const qinput = document.getElementById("qinput");
   const qasof = document.getElementById("qasof");
   const qvec = document.getElementById("qvec");
+  let activeTopo = "all";
+
+  function applyTopoFilter(topo) {
+    activeTopo = topo || "all";
+    if (qfilters) {
+      qfilters.querySelectorAll(".qfilter").forEach((btn) => {
+        const on = btn.getAttribute("data-topo") === activeTopo;
+        btn.classList.toggle("is-on", on);
+        btn.setAttribute("aria-pressed", on ? "true" : "false");
+      });
+    }
+    if (qlist) {
+      qlist.querySelectorAll(".ui-win__row").forEach((row) => {
+        const rTopo = row.getAttribute("data-topo") || "";
+        row.hidden = activeTopo !== "all" && rTopo !== activeTopo;
+      });
+    }
+    if (qscroll) qscroll.scrollTop = 0;
+  }
+
+  function updateFilterCounts() {
+    if (!qfilters || !qlist) return;
+    const rows = [...qlist.querySelectorAll(".ui-win__row")];
+    const counts = { all: rows.length };
+    rows.forEach((r) => {
+      const t = r.getAttribute("data-topo") || "";
+      if (t) counts[t] = (counts[t] || 0) + 1;
+    });
+    qfilters.querySelectorAll(".qfilter").forEach((btn) => {
+      const n = btn.querySelector(".qfilter__n");
+      const t = btn.getAttribute("data-topo") || "all";
+      if (n) n.textContent = String(counts[t] || 0);
+    });
+  }
 
   function selectRow(row) {
     if (!row) return;
@@ -64,8 +100,34 @@
     if (q) { qinput.value = q; runQuery(q, qasof.value || null); }
   }
 
+  if (qfilters) {
+    qfilters.addEventListener("click", (e) => {
+      const btn = e.target.closest(".qfilter");
+      if (btn) applyTopoFilter(btn.getAttribute("data-topo") || "all");
+    });
+  }
+
   if (qlist) {
     qlist.addEventListener("click", (e) => selectRow(e.target.closest(".ui-win__row")));
+    qlist.addEventListener("keydown", (e) => {
+      const row = e.target.closest(".ui-win__row");
+      if (!row) return;
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        selectRow(row);
+        return;
+      }
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const visible = [...qlist.querySelectorAll(".ui-win__row")].filter((r) => !r.hidden);
+        const idx = visible.indexOf(row);
+        const next = visible[idx + (e.key === "ArrowDown" ? 1 : -1)];
+        if (next) {
+          next.focus();
+          next.scrollIntoView({ block: "nearest" });
+        }
+      }
+    });
   }
 
   document.getElementById("qform").addEventListener("submit", (e) => {
@@ -321,19 +383,34 @@
       const data = await api("/api/presets");
       if (!data.presets || !data.presets.length || !qlist) return;
       qlist.innerHTML = "";
+      const topoTone = { cross_company: "4", cross_year: "3", intra_doc: "1" };
       data.presets.forEach((p, i) => {
         const li = document.createElement("li");
+        const topo = p.topology || "other";
         li.className = "ui-win__row" + (i === 0 ? " is-sel" : "");
         li.setAttribute("data-row", "");
+        li.setAttribute("data-topo", topo);
         li.setAttribute("data-q", p.question);
-        const tk = (p.tickers || []).join("/") || p.topology;
+        li.setAttribute("tabindex", "0");
+        const tk = (p.tickers || []).length > 1
+          ? p.tickers.join(" vs ")
+          : ((p.tickers || [])[0] || topo);
+        const num = String(i + 1).padStart(2, "0");
+        const safeTopoCls = /^[a-z_]+$/.test(topo) ? ` q-tag--${topo}` : "";
         li.innerHTML =
-          `<span class="ui-avatar" data-tone="${(i % 5) + 1}">${esc(tk.slice(0, 2).toUpperCase())}</span>` +
-          `<span class="ui-win__who">${esc(tk)}</span>` +
-          `<span class="ui-win__sub">${esc(p.question)}</span>` +
-          `<span class="q-row__meta"><span class="q-tag">${esc(p.topology)}</span><span class="q-tag">${p.hop_count} hops</span></span>`;
+          `<span class="ui-avatar" data-tone="${topoTone[topo] || ((i % 5) + 1)}">${num}</span>` +
+          `<span class="q-row__head">` +
+            `<span class="ui-win__who">${esc(tk)}</span>` +
+            `<span class="q-row__meta">` +
+              `<span class="q-tag${safeTopoCls}">${esc(topo)}</span>` +
+              `<span class="q-tag q-tag--hops">${p.hop_count} hops</span>` +
+            `</span>` +
+          `</span>` +
+          `<span class="ui-win__sub">${esc(p.question)}</span>`;
         qlist.appendChild(li);
       });
+      updateFilterCounts();
+      applyTopoFilter(activeTopo);
     } catch (_) { /* static list stands */ }
   })();
 
