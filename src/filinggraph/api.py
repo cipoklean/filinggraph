@@ -18,13 +18,14 @@ import os
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from selfgraph.errors import NotFoundError
 from sentence_transformers import SentenceTransformer
 
 from .config import DATA_DIR, RESULTS_DIR, ROOT_DIR, Settings, load_settings
-from .corpus import BenchmarkQuestion, FilingChunk, load_corpus, load_questions, select_stratified_questions
+from .corpus import TICKER_TO_COMPANY, BenchmarkQuestion, FilingChunk, load_corpus, load_questions, select_stratified_questions
 from .graph_store import FilingGraphRetriever, LocalSentenceEmbedder, open_selfgraph
 from .llm import OpenAICompatClient, build_qa_client
 from .vector_rag import FairVectorRAGIndex
@@ -244,6 +245,8 @@ def _edge_payload(e: Any) -> dict[str, Any]:
         "invalidated_at": getattr(e, "invalidated_at", None),
         "properties": getattr(e, "properties", {}),
         "source_uids": getattr(e, "source_uids", []),
+        "in_retrieved_sources": bool(getattr(e, "in_retrieved_sources", False)),
+        "supplied_to_model": bool(getattr(e, "supplied_to_model", False)),
     }
 
 
@@ -256,7 +259,7 @@ async def lifespan(app: FastAPI):
     encoder = SentenceTransformer(cfg.embed_model)
     embedder = LocalSentenceEmbedder(cfg.embed_model, encoder=encoder)
     vindex = FairVectorRAGIndex(chunks, model_name=cfg.embed_model, encoder=encoder)
-    qa_llm = build_qa_client(cfg)
+    qa_llm = build_qa_client(cfg, max_retries=3)
 
     graph_cm = open_selfgraph(cfg, embedder=embedder)
     graph = await graph_cm.__aenter__()
@@ -355,6 +358,7 @@ async def health() -> dict[str, Any]:
         "graph_counts": graph_counts,
         "corpus_chunks": len(app.state.chunks),
         "qa_model": cfg.llm_model,
+        "qa_fallback_model": cfg.llm_fallback_model,
         "judge_model": cfg.judge_model,
     }
 
@@ -429,7 +433,10 @@ async def query(req: QueryRequest, request: Request = None) -> dict[str, Any]:
         completion_tokens = 0
         cost_source = "abstained"
     else:
-        llm_res = await qa_llm.answer_question(req.question, ret.context)
+        try:
+            llm_res = await qa_llm.answer_question(req.question, ret.context)
+        except Exception as exc:
+            return _degraded_query_response(req, ret, llm_error=str(exc), t0=t0)
         answer_text = llm_res.content
         cost_usd = llm_res.cost_usd
         prompt_tokens = llm_res.prompt_tokens
@@ -441,7 +448,10 @@ async def query(req: QueryRequest, request: Request = None) -> dict[str, Any]:
     if req.compare_vector:
         vindex: FairVectorRAGIndex = app.state.vindex
         vret = vindex.retrieve(req.question, top_k=cfg.top_k_chunks, max_context_chars=cfg.max_context_chars)
-        vres = await qa_llm.answer_question(req.question, vret.context)
+        try:
+            vres = await qa_llm.answer_question(req.question, vret.context)
+        except Exception as exc:
+            return _degraded_query_response(req, ret, llm_error=str(exc), t0=t0)
         vector_comparison = {
             "answer": vres.content,
             "sources": [
@@ -483,6 +493,42 @@ async def query(req: QueryRequest, request: Request = None) -> dict[str, Any]:
     }
     cache.put(cache_key, payload)
     return payload
+
+
+def _degraded_query_response(
+    req: QueryRequest,
+    ret: Any,
+    *,
+    llm_error: str,
+    t0: float,
+) -> JSONResponse:
+    """503 degraded payload preserving every retrieved graph artifact on an upstream LLM outage."""
+    return JSONResponse(
+        status_code=503,
+        content={
+            "detail": "QA LLM unavailable; returning retrieved HydraDB graph evidence without a synthesized answer",
+            "cached": False,
+            "degraded": True,
+            "llm_error": llm_error,
+            "question": req.question,
+            "as_of": req.as_of,
+            "abstained": True,
+            "answer": None,
+            "answerability": ret.answerability,
+            "graph_errors": ret.graph_errors,
+            "latency_s": round(time.perf_counter() - t0, 3),
+            "retrieval_s": round(ret.retrieval_s, 3),
+            "sources": [
+                _source_payload(c, i + 1, sc)
+                for i, (c, sc) in enumerate(zip(ret.chunks, ret.chunk_scores or [None] * len(ret.chunks)))
+            ],
+            "graph_edges": [_edge_payload(e) for e in ret.graph_edges],
+            "supplied_graph_edges": [_edge_payload(e) for e in ret.supplied_graph_edges],
+            "connecting_paths": [[_edge_payload(e) for e in p] for p in ret.connecting_paths],
+            "superseded_edges": [_edge_payload(e) for e in ret.superseded_edges],
+            "seed_entities": ret.seed_entities,
+        },
+    )
 
 
 @app.get("/api/chunk/{chunk_uid:path}")
@@ -532,21 +578,39 @@ async def timeline(entity: str, as_of: str | None = None) -> dict[str, Any]:
     if ent_id is None:
         raise HTTPException(status_code=404, detail=f"entity {entity!r} not found in graph catalog")
 
+    issuer_ticker: str | None = ent_id.split(":", 1)[1].upper() if ent_id.startswith("company:") else None
+
     # Collect entity + 1-hop related instruments/metrics so company-level queries surface instrument-level supersessions
     try:
         nb = await graph.neighbors(ent_id, depth=1, direction="both", limit=120, as_of=as_of)
     except NotFoundError:
         raise HTTPException(status_code=404, detail=f"entity {ent_id!r} not found in graph") from None
+
+    other_tickers = {t for t in TICKER_TO_COMPANY if t != issuer_ticker} if issuer_ticker else set()
+
+    def _other_issuer_entity(eid: str) -> bool:
+        if eid.startswith("company:"):
+            return issuer_ticker is not None and eid != ent_id
+        if issuer_ticker is None:
+            return False
+        slug = eid.split(":", 1)[1]
+        return any(slug.startswith(f"{t.lower()}-") for t in other_tickers)
+
     from_ids: list[str] = [ent_id]
     for item in nb.neighbors:
-        if item.entity.id not in from_ids:
-            from_ids.append(item.entity.id)
+        nid = item.entity.id
+        if _other_issuer_entity(nid):
+            continue
+        if nid not in from_ids:
+            from_ids.append(nid)
         if len(from_ids) >= 80:
             break
 
     # Query HydraDB store.match_edges(..., current_only=False) grouped by (from_entity, relation_type)
     # so BOTH changed-target supersessions (e.g. maturity 2026 -> 2029) AND same-target revisions surface!
-    chains = await retriever.get_temporal_history(from_ids, rel_types=TEMPORAL_REL_TYPES, as_of=as_of)
+    chains = await retriever.get_temporal_history(
+        from_ids, rel_types=TEMPORAL_REL_TYPES, as_of=as_of, issuer_ticker=issuer_ticker
+    )
     timeline_entries: list[dict[str, Any]] = []
     for ch in chains:
         ver_payloads = []
@@ -563,6 +627,17 @@ async def timeline(entity: str, as_of: str | None = None) -> dict[str, Any]:
                     "invalidated_by": edge.invalidated_by,
                     "properties": edge.properties,
                     "source_uids": edge.source_uids,
+                    "valid_from": edge.event_time,
+                    "valid_until": edge.invalidated_at,
+                    "filing_years": sorted(
+                        {
+                            retriever.chunk_by_uid[u].fiscal_year
+                            for u in edge.source_uids
+                            if u in retriever.chunk_by_uid
+                        }
+                    ),
+                    "in_retrieved_sources": bool(getattr(edge, "in_retrieved_sources", False)),
+                    "supplied_to_model": bool(getattr(edge, "supplied_to_model", False)),
                 }
             )
         timeline_entries.append(
@@ -572,6 +647,7 @@ async def timeline(entity: str, as_of: str | None = None) -> dict[str, Any]:
                 "from_id": ch["from_id"],
                 "from_name": ch["from_name"],
                 "to_name": ch["current_to_name"],
+                "active_at_cutoff": ch.get("active_at_cutoff", True),
                 "has_supersession": ch["has_superseded"],
                 "changed_target": ch["changed_target"],
                 "versions": ver_payloads,

@@ -4,18 +4,41 @@
   "use strict";
 
   const params = new URLSearchParams(location.search);
-  const API = (params.get("api") || window.FILINGGRAPH_API_BASE || "").replace(/\/+$/, "");
+
+  /* ?api= accepts only same-origin relatives or trusted demo hosts */
+  function safeApiBase(raw) {
+    if (!raw) return "";
+    try {
+      const u = new URL(raw, location.origin);
+      if (u.origin === location.origin) return u.href.replace(/\/+$/, "");
+      if (u.protocol !== "https:" && u.protocol !== "http:") return "";
+      const h = u.hostname;
+      if (h === "localhost" || h === "127.0.0.1" || /\.vercel\.app$/.test(h) || /\.sslip\.io$/.test(h)) {
+        return u.href.replace(/\/+$/, "");
+      }
+    } catch (_) { /* malformed -> ignore */ }
+    return "";
+  }
+  const API = safeApiBase(params.get("api") || window.FILINGGRAPH_API_BASE || "");
   const isLocalStaticPreview =
     (location.hostname === "127.0.0.1" || location.hostname === "localhost") &&
     location.port !== "8050" &&
     !params.has("api") &&
     !window.FILINGGRAPH_API_BASE;
   const LIVE = !isLocalStaticPreview && location.protocol !== "file:";
+  const LOCAL_HOST =
+    location.hostname === "127.0.0.1" || location.hostname === "localhost" || location.protocol === "file:";
 
   async function api(path, opts) {
     if (!LIVE) throw new Error("static page");
     const r = await fetch(API + path, opts);
     if (!r.ok) {
+      if (r.status === 503) {
+        try {
+          const body = await r.json();
+          if (body && (body.degraded || body.sources)) { body.__status = 503; return body; }
+        } catch (_) { /* fall through */ }
+      }
       const err = new Error(path + " -> " + r.status);
       err.status = r.status;
       try {
@@ -31,6 +54,7 @@
   const qlist = document.getElementById("qlist");
   const qinput = document.getElementById("qinput");
   const qasof = document.getElementById("qasof");
+  const qvec = document.getElementById("qvec");
 
   function selectRow(row) {
     if (!row) return;
@@ -53,20 +77,32 @@
   /* ---- query -> dossier ---- */
   const dQ = document.getElementById("d-q");
   const dAnswer = document.getElementById("d-answer");
+  const dBanner = document.getElementById("d-banner");
+  const dSupplied = document.getElementById("d-supplied");
   const dPaths = document.getElementById("d-paths");
   const dTimeline = document.getElementById("d-timeline");
+  const dVector = document.getElementById("d-vector");
+  const dvAnswer = document.getElementById("dv-answer");
+  const dvSources = document.getElementById("dv-sources");
 
   function esc(s) {
     return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   }
 
+  function srcChipLabel(uid) {
+    const m = /^([A-Za-z]+)_10k_(\d{4})\.pdf::(page_\d+)::(chunk_\d+)$/.exec(uid || "");
+    if (!m) return uid;
+    return `${m[1]} FY${m[2].slice(2)} ${m[3].replace("page_", "p.")}`;
+  }
+
   let querySeq = 0;
 
   function edgePills(e, uidToRank) {
     return (e.source_uids || [])
-      .filter((u) => uidToRank[u] != null)
-      .map((u) => `<a class="src-pill" href="#src-${uidToRank[u]}" title="${esc(u)}">${uidToRank[u]}</a>`)
+      .map((u) => uidToRank[u] != null
+        ? `<a class="src-pill" href="#src-${uidToRank[u]}" title="${esc(u)}">${uidToRank[u]}</a>`
+        : `<button class="src-chip" type="button" data-chunk-uid="${esc(u)}" title="${esc(u)}">${esc(srcChipLabel(u))}</button>`)
       .join("");
   }
 
@@ -81,10 +117,12 @@
   }
 
   function chainRow(chain, uidToRank) {
-    const segs = (chain || []).map((e) =>
+    const edges = chain || [];
+    const tag = edges.length >= 2 ? "Multi-hop" : "Direct";
+    const segs = edges.map((e) =>
       `<b>${esc(e.from_name || e.from_id)}</b> → <span class="rel rel-pill">${esc(e.relation_type)}</span> → <b>${esc(e.to_name || e.to_id)}</b>` +
       edgePills(e, uidToRank));
-    return `<div class="path-row"><span class="rel">Multi-hop path:</span> ${segs.join(' <span class="rel">·</span> ')}</div>`;
+    return `<div class="path-row"><span class="path-tag">${tag}</span> ${segs.join(' <span class="rel">·</span> ')}</div>`;
   }
 
   function fyRow(e, old, uidToRank) {
@@ -94,15 +132,67 @@
       `<span>${right}${edgePills(e, uidToRank)}</span></div>`;
   }
 
+  function renderEvidence(res) {
+    const uidToRank = {};
+    (res.sources || []).forEach((s) => { uidToRank[s.chunk_uid] = s.rank; });
+
+    /* Model-supplied graph evidence: the exact triples injected into the QA prompt */
+    const supplied = res.supplied_graph_edges || [];
+    dSupplied.innerHTML = supplied.length
+      ? supplied.map((e) => edgeRow(e, uidToRank)).join("")
+      : '<div class="path-row"><span class="rel">No graph edges were supplied to the model for this question.</span></div>';
+
+    /* Walked HydraDB connecting paths + remaining walked edges */
+    let pathsHtml = "";
+    (res.connecting_paths || []).forEach((chain) => { pathsHtml += chainRow(chain, uidToRank); });
+    const edges = [...(res.graph_edges || []), ...(res.superseded_edges || [])];
+    const seen = new Set();
+    const dedup = edges.filter((e) => {
+      const k = (e.relation_id || "") + "|" + (e.from_name || e.from_id) + "|" + e.relation_type + "|" + (e.to_name || e.to_id) + "|" + (e.event_time || "");
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+    pathsHtml += dedup.map((e) => edgeRow(e, uidToRank)).join("");
+    if (res.degraded === true && !res.llm_error) {
+      const errs = (res.graph_errors || []).map(esc).join(" · ") || "graph retrieval degraded";
+      pathsHtml += `<div class="path-row"><span class="rel" style="color:var(--p-muted)">Graph degraded: ${errs}</span></div>`;
+    }
+    dPaths.innerHTML = pathsHtml ||
+      '<div class="path-row"><span class="rel">No graph paths for this question.</span></div>';
+
+    const rows = [];
+    for (const e of res.superseded_edges || []) rows.push(fyRow(e, true, uidToRank));
+    for (const e of res.graph_edges || []) {
+      if (e.event_time) rows.push(fyRow(e, false, uidToRank));
+    }
+    dTimeline.innerHTML = rows.length
+      ? rows.join("")
+      : '<div class="fy-row"><span class="rel" style="color:var(--p-muted)">No superseded relations detected for this query.</span></div>';
+
+    const parent = document.getElementById("dossier-body");
+    parent.querySelectorAll(".excerpt").forEach((n) => n.remove());
+    (res.sources || []).slice(0, 6).forEach((s) => {
+      const det = document.createElement("details");
+      det.className = "excerpt";
+      det.id = "src-" + s.rank;
+      if (s.rank === 1) det.open = true;
+      det.innerHTML =
+        `<summary>${esc(s.source_file)} · ${esc(s.page_id)} · ${esc(s.chunk_id)}</summary>` +
+        `<p class="excerpt__src">${esc(s.company_name)} · FY${s.fiscal_year} 10-K · ${esc(s.ticker)}</p>` +
+        `<div>${esc(s.excerpt)}</div>` +
+        `<button class="view-full" type="button" data-chunk-uid="${esc(s.chunk_uid)}">View full excerpt</button>`;
+      parent.appendChild(det);
+    });
+  }
+
   async function runQuery(question, asOf) {
     const mySeq = ++querySeq;
     dQ.textContent = question;
+    dBanner.classList.remove("is-on");
     dAnswer.innerHTML = '<span style="color:var(--p-muted)">Running retrieval…</span>';
-    dPaths.innerHTML = '<div class="path-row"><span class="rel">Walking graph…</span></div>';
-    dTimeline.innerHTML = '<div class="fy-row"><span class="rel">Checking temporal versions…</span></div>';
-    const parent = document.getElementById("dossier-body");
     try {
-      const body = { question, compare_vector: false };
+      const body = { question, compare_vector: !!(qvec && qvec.checked) };
       if (asOf) body.as_of = asOf;
       const res = await api("/api/query", {
         method: "POST",
@@ -114,66 +204,116 @@
       const uidToRank = {};
       (res.sources || []).forEach((s) => { uidToRank[s.chunk_uid] = s.rank; });
 
-      const pills = (res.sources || [])
-        .map((s) => `<a class="src-pill" href="#src-${s.rank}" title="${esc(s.chunk_uid)}">${s.rank}</a>`)
-        .join("");
-      let answerHtml = esc(res.answer) + (pills ? " " + pills : "");
-      if (res.abstained === true) {
-        answerHtml += ' <span class="rel-pill" style="color:var(--p-muted);background:color-mix(in srgb,var(--p-muted) 12%,transparent)">Abstained · insufficient verified evidence</span>';
+      if (res.llm_error || res.answer == null) {
+        /* 503 degraded: the QA LLM is down, but every retrieved artifact is intact */
+        dBanner.classList.add("is-on");
+        dAnswer.innerHTML = `<span style="color:var(--p-muted)">${esc(res.detail || "QA LLM unavailable")}${res.llm_error ? " · " + esc(res.llm_error) : ""}</span>`;
+      } else {
+        const pills = (res.sources || [])
+          .map((s) => `<a class="src-pill" href="#src-${s.rank}" title="${esc(s.chunk_uid)}">${s.rank}</a>`)
+          .join("");
+        let answerHtml = esc(res.answer) + (pills ? " " + pills : "");
+        if (res.abstained === true) {
+          answerHtml += ' <span class="rel-pill" style="color:var(--p-muted);background:color-mix(in srgb,var(--p-muted) 12%,transparent)">Abstained · insufficient verified evidence</span>';
+        }
+        dAnswer.innerHTML = answerHtml;
       }
-      dAnswer.innerHTML = answerHtml;
 
-      let pathsHtml = "";
-      (res.connecting_paths || []).forEach((chain) => { pathsHtml += chainRow(chain, uidToRank); });
-      const edges = [...(res.graph_edges || []), ...(res.superseded_edges || [])];
-      const seen = new Set();
-      const dedup = edges.filter((e) => {
-        const k = (e.relation_id || "") + "|" + (e.from_name || e.from_id) + "|" + e.relation_type + "|" + (e.to_name || e.to_id) + "|" + (e.event_time || "");
-        if (seen.has(k)) return false;
-        seen.add(k);
-        return true;
-      });
-      pathsHtml += dedup.map((e) => edgeRow(e, uidToRank)).join("");
-      if (res.degraded === true) {
-        const errs = (res.graph_errors || []).map(esc).join(" · ") || "graph retrieval degraded";
-        pathsHtml += `<div class="path-row"><span class="rel" style="color:var(--p-muted)">Graph degraded: ${errs}</span></div>`;
+      if (res.vector_comparison) {
+        dVector.classList.add("is-on");
+        dvAnswer.textContent = res.vector_comparison.answer || "(no answer)";
+        dvSources.innerHTML = (res.vector_comparison.sources || [])
+          .map((s) => `<div class="path-row"><span class="rel">[${s.rank}]</span> <b>${esc(s.source_file)}</b>` +
+            ` <span class="rel">· ${esc(s.page_id)} · ${esc(s.chunk_id)}</span>` +
+            `<button class="src-chip" type="button" data-chunk-uid="${esc(s.chunk_uid)}">${esc(srcChipLabel(s.chunk_uid))}</button></div>`)
+          .join("");
+      } else {
+        dVector.classList.remove("is-on");
       }
-      dPaths.innerHTML = pathsHtml ||
-        '<div class="path-row"><span class="rel">No graph paths for this question.</span></div>';
 
-      const rows = [];
-      for (const e of res.superseded_edges || []) rows.push(fyRow(e, true, uidToRank));
-      for (const e of res.graph_edges || []) {
-        if (e.event_time) rows.push(fyRow(e, false, uidToRank));
-      }
-      dTimeline.innerHTML = rows.length
-        ? rows.join("")
-        : '<div class="fy-row"><span class="rel" style="color:var(--p-muted)">No superseded relations detected for this query.</span></div>';
-
-      parent.querySelectorAll(".excerpt").forEach((n) => n.remove());
-      (res.sources || []).slice(0, 6).forEach((s) => {
-        const det = document.createElement("details");
-        det.className = "excerpt";
-        det.id = "src-" + s.rank;
-        if (s.rank === 1) det.open = true;
-        det.innerHTML =
-          `<summary>${esc(s.source_file)} · ${esc(s.page_id)} · ${esc(s.chunk_id)}</summary>` +
-          `<p class="excerpt__src">${esc(s.company_name)} · FY${s.fiscal_year} 10-K · ${esc(s.ticker)}</p>` +
-          `<div>${esc(s.excerpt)}</div>`;
-        parent.appendChild(det);
-      });
+      renderEvidence(res);
     } catch (err) {
       if (mySeq !== querySeq) return;
+      /* keep every piece of dossier evidence already on screen */
       if (err.status === 429) {
         dAnswer.innerHTML = `<span style="color:var(--p-muted)">${esc(err.detail || "Rate limit exceeded — please wait a moment.")}</span>`;
       } else {
-        dAnswer.innerHTML = `<span style="color:var(--p-muted)">API offline — start the backend with <code>make serve</code> (static dossier shown above). ${esc(err.message)}</span>`;
+        const hint = LOCAL_HOST
+          ? 'API offline — start the backend with <code>make serve</code>. '
+          : "The live API is unreachable right now. ";
+        dAnswer.innerHTML = `<span style="color:var(--p-muted)">${hint}${esc(err.message)}</span>`;
       }
-      dPaths.innerHTML = '<div class="path-row"><span class="rel">No graph paths — query did not run.</span></div>';
-      dTimeline.innerHTML = '<div class="fy-row"><span class="rel" style="color:var(--p-muted)">No superseded relations detected for this query.</span></div>';
-      parent.querySelectorAll(".excerpt").forEach((n) => n.remove());
     }
   }
+
+  /* ---- inline citation jump + full chunk modal ---- */
+  const dossierBody = document.getElementById("dossier-body");
+  const cm = document.getElementById("chunk-modal");
+
+  dossierBody.addEventListener("click", (e) => {
+    const pill = e.target.closest(".src-pill");
+    if (pill && pill.getAttribute("href")) {
+      e.preventDefault();
+      const det = document.getElementById(pill.getAttribute("href").slice(1));
+      if (det) { det.open = true; det.scrollIntoView({ behavior: "smooth", block: "center" }); }
+      return;
+    }
+    const chip = e.target.closest("[data-chunk-uid]");
+    if (chip) {
+      e.preventDefault();
+      openChunkModal(chip.getAttribute("data-chunk-uid"));
+    }
+  });
+
+  async function openChunkModal(uid) {
+    if (!cm) return;
+    document.getElementById("cm-loc").textContent = uid;
+    document.getElementById("cm-meta").textContent = "Loading filing chunk…";
+    document.getElementById("cm-text").textContent = "";
+    cm.showModal();
+    try {
+      const c = await api("/api/chunk/" + encodeURIComponent(uid));
+      document.getElementById("cm-loc").textContent = `${c.source_file} · ${c.page_id} · ${c.chunk_id}`;
+      document.getElementById("cm-meta").textContent = `${c.company_name} · FY${c.fiscal_year} 10-K · ${c.ticker}`;
+      document.getElementById("cm-text").textContent = c.text;
+    } catch (err) {
+      document.getElementById("cm-meta").textContent = "Chunk unavailable: " + err.message;
+    }
+  }
+  document.getElementById("cm-close").addEventListener("click", () => cm.close());
+  cm.addEventListener("click", (e) => { if (e.target === cm) cm.close(); });
+
+  /* ---- entity timeline chips ---- */
+  async function loadTimeline(entity) {
+    const asOf = qasof.value || "";
+    dTimeline.innerHTML = `<div class="fy-row"><span class="rel" style="color:var(--p-muted)">Loading ${esc(entity)} timeline${asOf ? " as of " + esc(asOf) : ""}…</span></div>`;
+    try {
+      const res = await api("/api/timeline?entity=" + encodeURIComponent(entity) + (asOf ? "&as_of=" + encodeURIComponent(asOf) : ""));
+      const rows = [];
+      for (const ch of res.timeline || []) {
+        for (const v of ch.versions || []) {
+          rows.push(fyRow(
+            {
+              from_name: ch.from_name, relation_type: ch.relation_type,
+              to_name: v.to_name, event_time: v.event_time,
+              invalidated_at: v.invalidated_at, source_uids: v.source_uids,
+            },
+            !v.is_current && !!v.invalidated_at,
+            {},
+          ));
+        }
+      }
+      const head = `<div class="fy-row"><span class="rel" style="color:var(--p-muted)">${esc(entity)} · ` +
+        `${res.changed_target_chains} changed-target chains · ${res.superseded_chains} superseded` +
+        `${res.as_of ? " · as of " + esc(res.as_of) : " · latest"}</span></div>`;
+      dTimeline.innerHTML = head + (rows.join("") ||
+        '<div class="fy-row"><span class="rel" style="color:var(--p-muted)">No temporal relations for this entity.</span></div>');
+    } catch (err) {
+      dTimeline.innerHTML = `<div class="fy-row"><span class="rel" style="color:var(--p-muted)">Timeline unavailable: ${esc(err.detail || err.message)}</span></div>`;
+    }
+  }
+  document.getElementById("tl-amt").addEventListener("click", () => loadTimeline("AMT"));
+  document.getElementById("tl-spg").addEventListener("click", () => loadTimeline("SPG"));
 
   /* ---- presets hydration ---- */
   (async () => {
@@ -204,19 +344,19 @@
         question_id: "qualitative_3hop_cross_company_type1-00059",
         topology: "cross_company",
         question: "How does AMT's use of subsidiary equity interests as collateral for the $525.0 million Series 2015-2 Notes compare with SPG's strategy of monetizing equity interests through disposals, particularly in light of SPG's $18.8 million gain from such transactions?",
-        answer: "The provided context does not contain the $525.0 million Series 2015-2 Notes figure, nor does it describe AMT pledging subsidiary equity interests as collateral for those notes. … The specific $18.8 million gain referenced in the question does not appear in the provided context, so that figure cannot be verified here.",
+        answer: "The provided context does not contain the $525.0 million Series 2015-2 Notes figure, nor does it describe AMT pledging subsidiary equity interests as collateral for those notes. …",
         verdict: "wrong",
         gold_chunk_uids: ["AMT_10k_2022.pdf::page_117::chunk_1", "SPG_10k_2022.pdf::page_63::chunk_1"],
-        retrieved_label: "6 chunks retrieved, both gold filings missed",
+        retrieved_label: "6 chunks retrieved, all FY2023/FY2024 — both FY2022 gold filings missed",
       },
       filinggraph: {
-        answer: "AMT's Series 2015-2 Notes ($525.0 million) are secured by mortgages on the 2015 Secured Sites and a security interest in substantially all personal property of the GTP Entities — including GTP Acquisition Partners' equity interests in its subsidiaries. SPG instead monetizes equity interests through disposals and exchanges: in 2021 it recorded a $18.8 million gain on the sale of equity interests.",
+        answer: "AMT's Series 2015-2 Notes ($525.0 million, issued May 2015 by wholly owned subsidiary GTP Acquisition Partners) are secured by mortgages on substantially all of the 2015 Secured Sites and their operating cash flows…",
         verdict: "correct",
         connecting_paths: [[
           { from_name: "Series 2015-2 Notes", relation_type: "SUBJECT_TO", to_name: "Financial Covenants" },
           { from_name: "SPG", relation_type: "SUBJECT_TO", to_name: "Financial Covenants" },
-          { from_name: "SPG", relation_type: "REPORTS_METRIC", to_name: "Disposals and Deconsolidations" },
         ]],
+        edges_label: "Series 2015-2 Notes → SUBJECT_TO → Financial Covenants ← SUBJECT_TO ← SPG · 3 connecting paths",
       },
     },
     {
@@ -224,18 +364,16 @@
         question_id: "quantitative_2hop_cross_year-00111",
         topology: "cross_year",
         question: "How did the net value of SPG's acquired above market lease intangibles evolve from 2022 to 2023, and what does this indicate about the company's lease portfolio during that period?",
-        answer: "The provided context does not contain the 2023 figures for acquired above market lease intangibles, so the 2022-to-2023 evolution of that specific line item cannot be determined. … A definitive conclusion about above market lease intangibles in 2023 requires the missing 2023 disclosure.",
+        answer: "The provided context does not contain the 2023 figures for acquired above market lease intangibles, so the 2022-to-2023 evolution of that specific line item cannot be determined. …",
         verdict: "wrong",
         gold_chunk_uids: ["SPG_10k_2022.pdf::page_107::chunk_8", "SPG_10k_2023.pdf::page_103::chunk_4"],
-        retrieved_label: "FY2022 gold chunk recalled, FY2023 gold chunk missed",
+        retrieved_label: "FY2022 gold page_107::chunk_8 recalled; FY2023 gold missed — Vector pulled non-gold SPG_10k_2023.pdf::page_153::chunk_5",
       },
       filinggraph: {
-        answer: "SPG's acquired above market lease intangibles, net, declined from $10,696 thousand at year-end 2022 to $5,629 thousand at year-end 2023 — about 47% — as amortization outpaced new acquisitions, consistent with an aging lease portfolio.",
+        answer: "SPG's acquired above market lease intangibles, net, declined from $10,696 thousand at year-end 2022 to $5,629 thousand at year-end 2023, a decrease of $5,067 thousand (about 47%)…",
         verdict: "correct",
-        connecting_paths: [[
-          { from_name: "SPG", relation_type: "REPORTS_METRIC", to_name: "Acquired Above Market Lease Intangibles" },
-          { from_name: "Accumulated Amortization", relation_type: "IMPACTS", to_name: "Acquired Above Market Lease Intangibles" },
-        ]],
+        connecting_paths: [],
+        edges_label: "paths: 0 — answered from 8 supplied graph edges: SPG → DISCLOSES / Accumulated Amortization → IMPACTS → Acquired Above Market Lease Intangibles",
       },
     },
     {
@@ -243,18 +381,19 @@
         question_id: "quantitative_2hop_intra_doc-00572",
         topology: "intra_doc",
         question: "What is the total amount of perpetual land easement payments reported by AMT in the cash flows from financing activities for both periods mentioned in the provided excerpts, and how does this impact the company's deferred financing costs?",
-        answer: "The provided 10-K context does not contain any figure for perpetual land easement payments reported by AMT in cash flows from financing activities, nor any disclosure of how such payments would impact the company's deferred financing costs. … The specific figures and the deferred financing cost impact are therefore missing from the provided context and cannot be quantified.",
+        answer: "The provided 10-K context does not contain any figure for perpetual land easement payments reported by AMT in cash flows from financing activities, nor any disclosure of how such payments would impact deferred financing costs. …",
         verdict: "wrong",
         gold_chunk_uids: ["AMT_10k_2024.pdf::page_136::chunk_5", "AMT_10k_2024.pdf::page_136::chunk_3"],
-        retrieved_label: "both gold page_136 chunks missed",
+        retrieved_label: "both gold AMT_10k_2024 page_136 chunks missed",
       },
       filinggraph: {
-        answer: "Perpetual land easement payments, reported inside 'Deferred financing costs and other financing activities': $32.7 million in FY2024 plus $38.7 million in FY2023 — $71.4 million total; the $38.7 million was roughly 27% of that combined FY2023 line ($144.5 million).",
+        answer: "Perpetual land easement payments (within Deferred financing costs and other financing activities): FY2024 $32.7 million, FY2023 $38.7 million — $71.4 million total…",
         verdict: "correct",
         connecting_paths: [[
-          { from_name: "AMT", relation_type: "DISCLOSES", to_name: "Cash Flows from Financing" },
           { from_name: "AMT", relation_type: "REPORTS_METRIC", to_name: "Perpetual Land Easement" },
+          { from_name: "AMT", relation_type: "REPORTS_METRIC", to_name: "Deferred Financing Costs" },
         ]],
+        edges_label: "AMT → REPORTS_METRIC → Perpetual Land Easement · AMT → DISCLOSES → Cash Flows from Financing · 6 connecting paths",
       },
     },
   ];
@@ -266,15 +405,16 @@
     if (!p || !p.vector_rag) return;
     const v = p.vector_rag;
     const vc = (verdict) => "v-chip v-chip--" + (verdict === "correct" ? "correct" : verdict === "partial" ? "partial" : "wrong");
-    document.getElementById("pv-q").textContent = v.question;
-    document.getElementById("pv-a").textContent = v.answer;
+    const clip = (s, n) => { s = String(s || ""); return s.length > n ? s.slice(0, n - 1).replace(/\s+\S*$/, "") + "…" : s; };
+    document.getElementById("pv-q").textContent = clip(v.question, 160);
+    document.getElementById("pv-a").textContent = clip(v.answer, 240);
     document.getElementById("pv-verdict").textContent = v.verdict;
     document.getElementById("pv-verdict").className = vc(v.verdict);
-    document.getElementById("pv-hops").textContent =
+    document.getElementById("pv-hops").textContent = clip(
       "gold: " + (v.gold_chunk_uids || []).join(" + ") + " · retrieved: " +
-      (v.retrieved_label || (v.retrieved_chunk_uids || []).join(", "));
+      (v.retrieved_label || (v.retrieved_chunk_uids || []).join(", ")), 120);
     if (p.filinggraph) {
-      document.getElementById("pf-q").textContent = p.filinggraph.answer || "";
+      document.getElementById("pf-q").textContent = clip(p.filinggraph.answer || "", 240);
       document.getElementById("pf-verdict").textContent = p.filinggraph.verdict;
       document.getElementById("pf-verdict").className = vc(p.filinggraph.verdict);
       const chains = (p.filinggraph.connecting_paths || [])
@@ -285,7 +425,7 @@
         chains.join(" · ") ||
         (p.filinggraph.graph_edges || []).slice(0, 4)
           .map((e) => `${e.from_name || "?"} → ${e.relation_type || "?"} → ${e.to_name || "?"}`).join(" · ");
-      document.getElementById("pf-hops").textContent = edges || "graph paths recorded in eval_results.json";
+      document.getElementById("pf-hops").textContent = clip(edges || "graph paths recorded in eval_results.json", 120);
     }
   }
   if (pairTabs) {

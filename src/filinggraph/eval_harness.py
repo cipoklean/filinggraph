@@ -25,7 +25,7 @@ from .corpus import (
 )
 from .graph_store import FilingGraphRetriever, LocalSentenceEmbedder, open_selfgraph
 from .llm import OpenAICompatClient, build_judge_client, build_qa_client
-from .vector_rag import FairVectorRAGIndex, HybridBM25RAGIndex
+from .vector_rag import FairVectorRAGIndex, HybridBM25RAGIndex, complete_chunk_uids
 
 
 @dataclass
@@ -91,6 +91,16 @@ def _bootstrap_ci(values: list[float], n_boot: int = 2000, seed: int = 42) -> tu
     lo = means[int(0.025 * n_boot)]
     hi = means[int(0.975 * n_boot)]
     return (round(lo, 4), round(hi, 4))
+
+
+def _mcnemar_exact_p(wins: int, losses: int) -> float:
+    """Exact two-sided McNemar p-value: binomial test on discordant pairs (p=0.5)."""
+    n = wins + losses
+    if n == 0:
+        return 1.0
+    k = min(wins, losses)
+    tail = sum(math.comb(n, i) for i in range(0, k + 1)) / (2**n)
+    return min(1.0, 2.0 * tail)
 
 
 def _percentile(vals: list[float], p: float) -> float:
@@ -527,16 +537,26 @@ async def run_retrieval_ablation_371(
     hindex = HybridBM25RAGIndex(corpus, model_name=cfg.embed_model, encoder=shared_encoder)
     embedder = LocalSentenceEmbedder(cfg.embed_model, encoder=shared_encoder)
 
-    arm_hits: dict[str, list[tuple[BenchmarkQuestion, bool, float, int]]] = {}
+    arm_hits: dict[str, list[tuple[BenchmarkQuestion, bool, float, int, list[str], bool]]] = {}
 
     def _eval_sync(arm_name: str, index_obj: Any) -> None:
         rows = []
         for q in questions:
             ret = index_obj.retrieve(q.question, top_k=cfg.top_k_chunks, max_context_chars=cfg.max_context_chars)
-            uids = {c.chunk_uid for c in ret.chunks}
+            uids = [c.chunk_uid for c in ret.chunks]
+            complete_uids = complete_chunk_uids(ret.chunks, cfg.max_context_chars)
             gold = set(q.gold_chunk_uids)
-            hit = len(gold & uids)
-            rows.append((q, hit == len(gold), hit / max(len(gold), 1), len(ret.context)))
+            hit = len(gold & set(uids))
+            rows.append(
+                (
+                    q,
+                    hit == len(gold),
+                    hit / max(len(gold), 1),
+                    len(ret.context),
+                    uids,
+                    len(gold & complete_uids) == len(gold),
+                )
+            )
         arm_hits[arm_name] = rows
 
     _eval_sync("vector_rag", vindex)
@@ -564,12 +584,20 @@ async def run_retrieval_ablation_371(
                         strict_graph_errors=(_mode != "none"),
                         include_temporal=False,
                     )
-                    uids = {c.chunk_uid for c in ret.chunks}
+                    uids = [c.chunk_uid for c in ret.chunks]
+                    complete_uids = complete_chunk_uids(ret.chunks, cfg.max_context_chars)
                     gold = set(q.gold_chunk_uids)
-                    hit = len(gold & uids)
+                    hit = len(gold & set(uids))
                     if (idx + 1) % 100 == 0 or (idx + 1) == len(questions):
                         print(f"  [ablation-371 {_arm}] {idx + 1}/{len(questions)}", flush=True)
-                    return (q, hit == len(gold), hit / max(len(gold), 1), len(ret.context))
+                    return (
+                        q,
+                        hit == len(gold),
+                        hit / max(len(gold), 1),
+                        len(ret.context),
+                        uids,
+                        len(gold & complete_uids) == len(gold),
+                    )
 
             rows = list(await asyncio.gather(*[_one(q, i) for i, q in enumerate(questions)]))
             arm_hits[arm_name] = rows
@@ -577,26 +605,51 @@ async def run_retrieval_ablation_371(
     summaries: dict[str, Any] = {}
     for arm_name, rows in arm_hits.items():
         n = len(rows)
-        all_flags = [1.0 if ok else 0.0 for _, ok, _, _ in rows]
-        rec_vals = [rec for _, _, rec, _ in rows]
+        all_flags = [1.0 if ok else 0.0 for _, ok, _, _, _, _ in rows]
+        complete_flags = [1.0 if cok else 0.0 for _, _, _, _, _, cok in rows]
+        rec_vals = [rec for _, _, rec, _, _, _ in rows]
         by_topo: dict[str, Any] = {}
-        for topo in sorted({q.topology for q, _, _, _ in rows}):
+        for topo in sorted({q.topology for q, _, _, _, _, _ in rows}):
             sub = [r for r in rows if r[0].topology == topo]
             by_topo[topo] = {
                 "n": len(sub),
-                "all_hops_hits": sum(1 for _, ok, _, _ in sub if ok),
-                "all_hops_recall": round(sum(1 for _, ok, _, _ in sub if ok) / max(len(sub), 1), 4),
-                "hop_recall": round(sum(rec for _, _, rec, _ in sub) / max(len(sub), 1), 4),
+                "all_hops_hits": sum(1 for _, ok, _, _, _, _ in sub if ok),
+                "all_hops_recall": round(sum(1 for _, ok, _, _, _, _ in sub if ok) / max(len(sub), 1), 4),
+                "hop_recall": round(sum(rec for _, _, rec, _, _, _ in sub) / max(len(sub), 1), 4),
             }
         summaries[arm_name] = {
             "n": n,
-            "all_hops_hits": sum(1 for _, ok, _, _ in rows if ok),
+            "all_hops_hits": sum(1 for _, ok, _, _, _, _ in rows if ok),
             "all_hops_recall": round(sum(all_flags) / n, 4),
             "all_hops_recall_ci95": list(_bootstrap_ci(all_flags)),
+            "complete_all_hops_hits": sum(1 for _, _, _, _, _, cok in rows if cok),
+            "complete_all_hops_recall": round(sum(complete_flags) / n, 4),
             "hop_recall": round(sum(rec_vals) / n, 4),
-            "max_context_chars_observed": max((cc for _, _, _, cc in rows), default=0),
+            "max_context_chars_observed": max((cc for _, _, _, cc, _, _ in rows), default=0),
             "by_topology": by_topo,
         }
+
+    # Per-question deterministic records for downstream audits and McNemar
+    records: list[dict[str, Any]] = []
+    for i, q in enumerate(questions):
+        rec_arms: dict[str, Any] = {}
+        for arm_name, rows in arm_hits.items():
+            row = rows[i]
+            rec_arms[arm_name] = {
+                "retrieved_uids": row[4],
+                "all_hops_recalled": bool(row[1]),
+                "complete_all_hops_recalled": bool(row[5]),
+                "hop_recall": row[2],
+            }
+        records.append(
+            {
+                "question_id": q.id,
+                "topology": q.topology,
+                "hop_count": q.hop_count,
+                "gold_chunk_uids": q.gold_chunk_uids,
+                "arms": rec_arms,
+            }
+        )
 
     paired: dict[str, Any] = {}
     for base_arm in ("vector_rag", "hybrid_rag", "matched_nograph"):
@@ -604,13 +657,16 @@ async def run_retrieval_ablation_371(
             b_rows = arm_hits[base_arm]
             c_rows = arm_hits[cand_arm]
             diffs = [(1.0 if c[1] else 0.0) - (1.0 if b[1] else 0.0) for b, c in zip(b_rows, c_rows)]
+            wins = sum(1 for d in diffs if d > 0)
+            losses = sum(1 for d in diffs if d < 0)
             paired[f"{cand_arm}_vs_{base_arm}"] = {
                 "n": len(diffs),
-                "wins": sum(1 for d in diffs if d > 0),
-                "losses": sum(1 for d in diffs if d < 0),
+                "wins": wins,
+                "losses": losses,
                 "ties": sum(1 for d in diffs if d == 0),
                 "all_hops_recall_diff": round(sum(diffs) / len(diffs), 4),
                 "all_hops_recall_diff_ci95": list(_bootstrap_ci(diffs)),
+                "mcnemar_p": round(_mcnemar_exact_p(wins, losses), 6),
             }
 
     payload = {
@@ -623,6 +679,7 @@ async def run_retrieval_ablation_371(
         "max_context_chars": cfg.max_context_chars,
         "summaries": summaries,
         "paired": paired,
+        "records": records,
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -634,6 +691,7 @@ async def run_retrieval_ablation_371(
         )
         print(
             f"  {arm:22s}: all_hops={s['all_hops_hits']:3d}/{s['n']} ({s['all_hops_recall']*100:5.1f}%) "
+            f"complete={s.get('complete_all_hops_hits', 0):3d}/{s['n']} ({s.get('complete_all_hops_recall', 0.0)*100:5.1f}%) "
             f"hop_rec={s['hop_recall']*100:5.1f}% max_ctx={s['max_context_chars_observed']} | {ts}"
         )
     return payload
@@ -691,7 +749,7 @@ def main() -> None:
     parser.add_argument("--concurrency", type=int, default=3)
     parser.add_argument("--out", default=str(RESULTS_DIR / "eval_results.json"))
     parser.add_argument("--rejudge", default="", help="Path to existing eval JSON to re-score with judge only")
-    parser.add_argument("--ablation-371", action="store_true", help="Run zero-LLM 6-arm deterministic retrieval ablation across all 371 official test questions")
+    parser.add_argument("--ablation-371", action="store_true", help="Run zero-LLM 4-arm deterministic retrieval ablation across all 371 official test questions")
     args = parser.parse_args()
 
     if args.ablation_371:

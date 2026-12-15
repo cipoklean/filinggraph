@@ -133,6 +133,59 @@ def _canonicalize_company_name(name: str) -> str:
     return s
 
 
+_MARKET_WIDE_BENCHMARKS = frozenset({"libor", "sofr", "euribor", "prime rate", "federal funds rate"})
+_INSTRUMENT_NAME_RE = re.compile(r"\b(facility|facilities|term loan|loan|securitization|notes?|bonds?|indenture|revolver)\b", re.I)
+
+
+def qualify_issuer_instruments(facts: dict[str, Any], ticker: str) -> dict[str, Any]:
+    """Prefix generic issuer-owned FinancialInstrument names with the filing ticker.
+
+    Keeps market-wide benchmarks (LIBOR, SOFR, ...) and names already carrying the ticker
+    or company name untouched; applies the same rename map to relation endpoints.
+    """
+    ticker = (ticker or "").upper()
+    if not ticker or not isinstance(facts, dict):
+        return facts
+    company = TICKER_TO_COMPANY.get(ticker, "")
+    renames: dict[str, str] = {}
+
+    def _qualified(name: str) -> str | None:
+        s = name.strip()
+        if not s or s.lower() in _MARKET_WIDE_BENCHMARKS:
+            return None
+        if s.upper().startswith(ticker) or (company and company.lower() in s.lower()):
+            return None
+        if not _INSTRUMENT_NAME_RE.search(s):
+            return None
+        qualified = f"{ticker} {s}"
+        if len(qualified.split()) > 5:
+            qualified = " ".join(qualified.split()[:5])
+        return qualified if qualified != s else None
+
+    for item in facts.get("entities") or []:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("type") or "") != "FinancialInstrument":
+            continue
+        name = str(item.get("name") or "")
+        qualified = _qualified(name)
+        if qualified:
+            renames[name.strip()] = qualified
+            item["name"] = qualified
+            aliases = item.get("aliases")
+            if isinstance(aliases, list) and name.strip() not in aliases:
+                aliases.append(name.strip())
+    for rel in facts.get("relations") or []:
+        if not isinstance(rel, dict):
+            continue
+        for key in ("from_entity", "to_entity"):
+            raw = str(rel.get(key) or "")
+            qualified = renames.get(raw.strip()) or _qualified(raw)
+            if qualified:
+                rel[key] = qualified
+    return facts
+
+
 def _normalize_entity_type(raw_type: str) -> str:
     low = re.sub(r"[^a-z]+", "", raw_type.lower())
     if low in _TYPE_LOOKUP:
@@ -195,10 +248,16 @@ class FilingGraphSelfGraphLLM:
         self.calls += 1
 
         raw = _extract_json_object(res.content)
+        chunk_ticker = ""
+        m_tick = re.search(r"\(([A-Z]{2,5})\)", user.split("\n", 1)[0])
+        if m_tick and m_tick.group(1) in TICKER_TO_COMPANY:
+            chunk_ticker = m_tick.group(1)
         if output is EntitiesOut:
             raw = self._sanitize_entities(raw)
+            raw = qualify_issuer_instruments(raw, chunk_ticker)
         elif output is RelationsOut:
             raw = self._sanitize_relations(raw)
+            raw = qualify_issuer_instruments(raw, chunk_ticker)
         return output.model_validate(raw)
 
     @staticmethod
@@ -441,6 +500,8 @@ class GraphPathEdge:
     source_uids: list[str] = field(default_factory=list)
     invalidated_by: str | None = None
     relation_id: str | None = None
+    in_retrieved_sources: bool = False
+    supplied_to_model: bool = False
 
 
 @dataclass
@@ -468,6 +529,7 @@ class FilingGraphRetriever:
         graph: SelfGraph,
         chunks: list[FilingChunk],
         embedder: LocalSentenceEmbedder,
+        catalog_ttl_s: float = 300.0,
     ) -> None:
         self.graph = graph
         self.chunks = list(chunks)
@@ -505,6 +567,13 @@ class FilingGraphRetriever:
                 self._df[t] = self._df.get(t, 0) + 1
         self._avg_dl = sum(self._doc_len.values()) / max(len(self.chunks), 1)
         self._catalog_loaded = False
+        self._catalog_loaded_at = 0.0
+        self.catalog_ttl_s = catalog_ttl_s
+        self._catalog_lock = asyncio.Lock()
+
+    def invalidate_catalog(self) -> None:
+        self._catalog_loaded = False
+        self._catalog_loaded_at = 0.0
 
     def _bm25_scores(self, q_tokens: list[str]) -> dict[str, float]:
         if not q_tokens:
@@ -532,96 +601,115 @@ class FilingGraphRetriever:
         return {u: 0.0 for u in scores}
 
     async def load_catalog(self, *, force: bool = False) -> None:
-        if self._catalog_loaded and not force:
+        if (
+            self._catalog_loaded
+            and not force
+            and (time.monotonic() - self._catalog_loaded_at) < self.catalog_ttl_s
+        ):
             return
-        self._entities_by_id.clear()
-        self._alias_index.clear()
-        self._evidence_by_target.clear()
-        self._entities_by_chunk.clear()
-        self._source_by_sv.clear()
-        self._entity_chunk_df.clear()
+        async with self._catalog_lock:
+            if (
+                self._catalog_loaded
+                and not force
+                and (time.monotonic() - self._catalog_loaded_at) < self.catalog_ttl_s
+            ):
+                return
 
-        cur = None
-        while True:
-            page = await self.graph.entities.list(limit=500, cursor=cur)
-            for ent in page.items:
-                self._entities_by_id[ent.id] = ent
-                names = [ent.name] + list(ent.aliases or [])
-                for raw_name in names:
-                    norm = raw_name.strip().lower()
-                    if len(norm) >= 2:
-                        self._alias_index.append((norm, ent.id, len(norm.split())))
-            if not page.next_cursor:
-                break
-            cur = page.next_cursor
-        # Prefer longer/more specific names first
-        self._alias_index.sort(key=lambda x: (-x[2], -len(x[0])))
+            # Build every catalog structure in locals, then swap atomically so concurrent
+            # readers never observe a partially cleared index.
+            entities_by_id: dict[str, Any] = {}
+            alias_index: list[tuple[str, str, int]] = []
+            evidence_by_target: dict[str, list[str]] = {}
+            entities_by_chunk: dict[str, list[str]] = {}
+            source_by_sv: dict[str, str] = {}
+            entity_chunk_df: dict[str, int] = {}
 
-        # Load Evidence nodes from HydraDB once for O(1) relation/entity/source_version -> SEC chunk_uid mapping
-        ev_id_gt: str | None = None
-        while True:
-            ev_nodes = await self.graph.store.match_nodes(self.graph.namespace, "Evidence", limit=1000, id_gt=ev_id_gt)
-            if not ev_nodes:
-                break
-            for ev in ev_nodes:
-                sid = ev.get("source_id")
-                if not isinstance(sid, str) or sid not in self.chunk_by_uid:
-                    continue
-                tid = ev.get("target_id")
-                if isinstance(tid, str) and tid:
-                    lst = self._evidence_by_target.setdefault(tid, [])
-                    if sid not in lst:
-                        lst.append(sid)
-                sv = ev.get("source_version")
-                if isinstance(sv, str) and sv and sv not in self._source_by_sv:
-                    self._source_by_sv[sv] = sid
-            if len(ev_nodes) < 1000:
-                break
-            last_id = ev_nodes[-1].get("id")
-            if not isinstance(last_id, str) or last_id == ev_id_gt:
-                break
-            ev_id_gt = last_id
+            cur = None
+            while True:
+                page = await self.graph.entities.list(limit=500, cursor=cur)
+                for ent in page.items:
+                    entities_by_id[ent.id] = ent
+                    names = [ent.name] + list(ent.aliases or [])
+                    for raw_name in names:
+                        norm = raw_name.strip().lower()
+                        if len(norm) >= 2:
+                            alias_index.append((norm, ent.id, len(norm.split())))
+                if not page.next_cursor:
+                    break
+                cur = page.next_cursor
+            # Prefer longer/more specific names first
+            alias_index.sort(key=lambda x: (-x[2], -len(x[0])))
 
-        for tid, uids in self._evidence_by_target.items():
-            if not tid.startswith("relation:"):
-                self._entity_chunk_df[tid] = len(uids)
-                for uid in uids:
-                    self._entities_by_chunk.setdefault(uid, []).append(tid)
+            # Load Evidence nodes from HydraDB once for O(1) relation/entity/source_version -> SEC chunk_uid mapping
+            ev_id_gt: str | None = None
+            while True:
+                ev_nodes = await self.graph.store.match_nodes(self.graph.namespace, "Evidence", limit=1000, id_gt=ev_id_gt)
+                if not ev_nodes:
+                    break
+                for ev in ev_nodes:
+                    sid = ev.get("source_id")
+                    if not isinstance(sid, str) or sid not in self.chunk_by_uid:
+                        continue
+                    tid = ev.get("target_id")
+                    if isinstance(tid, str) and tid:
+                        lst = evidence_by_target.setdefault(tid, [])
+                        if sid not in lst:
+                            lst.append(sid)
+                    sv = ev.get("source_version")
+                    if isinstance(sv, str) and sv and sv not in source_by_sv:
+                        source_by_sv[sv] = sid
+                if len(ev_nodes) < 1000:
+                    break
+                last_id = ev_nodes[-1].get("id")
+                if not isinstance(last_id, str) or last_id == ev_id_gt:
+                    break
+                ev_id_gt = last_id
 
-        # Precompute (or load disk-cached) normalized MiniLM embeddings over short entity names for fast semantic seeding
-        self._entity_ids_order = list(self._entities_by_id.keys())
-        if self._entity_ids_order:
-            ent_texts = [
-                f"{self._entities_by_id[eid].name} ({self._entities_by_id[eid].type})"
-                for eid in self._entity_ids_order
-            ]
-            cache_key = hashlib.sha256(
-                (self.embedder.model + "\n" + str(len(self._entity_ids_order)) + "\n" + "\n".join(self._entity_ids_order)).encode("utf-8")
-            ).hexdigest()[:16]
-            ent_cache = DATA_DIR / f"entity_emb_{cache_key}.npy"
-            if ent_cache.is_file():
-                arr = np.load(ent_cache)
-                if arr.shape[0] == len(self._entity_ids_order):
-                    self._entity_embeddings = np.asarray(arr, dtype=np.float32)
-                else:
-                    self._entity_embeddings = None
-            else:
-                self._entity_embeddings = None
-            if self._entity_embeddings is None:
-                e_vecs = await asyncio.to_thread(
-                    self.embedder.encoder.encode,
-                    ent_texts,
-                    batch_size=128,
-                    normalize_embeddings=True,
-                    show_progress_bar=False,
-                )
-                self._entity_embeddings = np.asarray(e_vecs, dtype=np.float32)
-                ent_cache.parent.mkdir(parents=True, exist_ok=True)
-                np.save(ent_cache, self._entity_embeddings)
-        else:
-            self._entity_embeddings = None
+            for tid, uids in evidence_by_target.items():
+                if not tid.startswith("relation:"):
+                    entity_chunk_df[tid] = len(uids)
+                    for uid in uids:
+                        entities_by_chunk.setdefault(uid, []).append(tid)
 
-        self._catalog_loaded = True
+            # Precompute (or load disk-cached) normalized MiniLM embeddings over short entity names for fast semantic seeding
+            entity_ids_order = list(entities_by_id.keys())
+            entity_embeddings: np.ndarray | None = None
+            if entity_ids_order:
+                ent_texts = [
+                    f"{entities_by_id[eid].name} ({entities_by_id[eid].type})"
+                    for eid in entity_ids_order
+                ]
+                cache_key = hashlib.sha256(
+                    (self.embedder.model + "\n" + str(len(entity_ids_order)) + "\n" + "\n".join(entity_ids_order)).encode("utf-8")
+                ).hexdigest()[:16]
+                ent_cache = DATA_DIR / f"entity_emb_{cache_key}.npy"
+                if ent_cache.is_file():
+                    arr = np.load(ent_cache)
+                    if arr.shape[0] == len(entity_ids_order):
+                        entity_embeddings = np.asarray(arr, dtype=np.float32)
+                if entity_embeddings is None:
+                    e_vecs = await asyncio.to_thread(
+                        self.embedder.encoder.encode,
+                        ent_texts,
+                        batch_size=128,
+                        normalize_embeddings=True,
+                        show_progress_bar=False,
+                    )
+                    entity_embeddings = np.asarray(e_vecs, dtype=np.float32)
+                    ent_cache.parent.mkdir(parents=True, exist_ok=True)
+                    np.save(ent_cache, entity_embeddings)
+
+            # Atomic swap: no awaits inside this block.
+            self._entities_by_id = entities_by_id
+            self._alias_index = alias_index
+            self._evidence_by_target = evidence_by_target
+            self._entities_by_chunk = entities_by_chunk
+            self._source_by_sv = source_by_sv
+            self._entity_chunk_df = entity_chunk_df
+            self._entity_ids_order = entity_ids_order
+            self._entity_embeddings = entity_embeddings
+            self._catalog_loaded = True
+            self._catalog_loaded_at = time.monotonic()
 
     def _semantic_anchor_entities(self, q_vec: np.ndarray, *, top_n: int = 6, min_sim: float = 0.48) -> list[str]:
         if self._entity_embeddings is None or not self._entity_ids_order:
@@ -762,6 +850,7 @@ class FilingGraphRetriever:
         *,
         rel_types: tuple[str, ...] = TEMPORAL_REL_TYPES,
         as_of: str | None = None,
+        issuer_ticker: str | None = None,
         limit_per_type: int = 200,
     ) -> list[dict[str, Any]]:
         """Query HydraDB for BOTH current and superseded Entity->Entity edges grouped by (from_entity, relation_type).
@@ -769,6 +858,8 @@ class FilingGraphRetriever:
         SelfGraph's max_count=1 supersession creates a new relation id when the target entity changes
         (e.g., maturity year 2026 -> 2029), invalidating the prior edge on the same (from_entity, type).
         Grouping by (from_entity, type) across current_only=False surfaces all changed-target supersessions.
+        Provenance is filtered point-in-time at `as_of` and per `issuer_ticker`, and each version's
+        `is_current` is recomputed as a half-open [event_time, invalidated_at) validity at the cutoff.
         """
         await self.load_catalog()
         clean_ids = list(dict.fromkeys(eid for eid in from_entity_ids if eid))
@@ -776,8 +867,43 @@ class FilingGraphRetriever:
             return []
 
         as_of_cut = str(as_of)[:10] if as_of else None
+        as_of_year = int(as_of_cut[:4]) if as_of_cut else None
+        tkr = issuer_ticker.upper() if issuer_ticker else None
+        max_corpus_fy = max((c.fiscal_year for c in self.chunks), default=0)
         grouped: dict[tuple[str, str], list[GraphPathEdge]] = {}
         seen_sig: set[tuple[str, str, str, str | None, str | None]] = set()
+
+        def _filter_uids(edge: GraphPathEdge) -> list[str]:
+            uids = edge.source_uids
+            if as_of_year is not None:
+                uids = [
+                    u
+                    for u in uids
+                    if u in self.chunk_by_uid and self.chunk_by_uid[u].fiscal_year <= as_of_year
+                ]
+            if tkr is not None:
+                uids = [
+                    u
+                    for u in uids
+                    if u in self.chunk_by_uid and self.chunk_by_uid[u].ticker.upper() == tkr
+                ]
+            if edge.event_time:
+                try:
+                    ey = int(str(edge.event_time)[:4])
+                except ValueError:
+                    ey = 0
+                if ey:
+                    # Prefer revision-matched provenance: a version disclosed in FY ey, or (for
+                    # subsequent events past the last filing year) in the latest filing FY ey-1.
+                    matched = [
+                        u
+                        for u in uids
+                        if self.chunk_by_uid[u].fiscal_year == ey
+                        or (ey > max_corpus_fy and self.chunk_by_uid[u].fiscal_year == ey - 1)
+                    ]
+                    if matched:
+                        uids = matched
+            return uids
 
         async def _fetch_type(rtype: str) -> list[dict[str, Any]]:
             return await self.graph.store.match_edges(
@@ -796,6 +922,16 @@ class FilingGraphRetriever:
                 edge = self._raw_edge_to_graph_edge(raw)
                 if as_of_cut and edge.event_time and edge.event_time > as_of_cut:
                     continue
+                edge.source_uids = _filter_uids(edge)
+                if tkr is not None and not edge.source_uids:
+                    continue
+                if as_of_cut is None:
+                    valid_at_cutoff = bool(edge.is_current)
+                else:
+                    valid_at_cutoff = (edge.event_time is None or edge.event_time <= as_of_cut) and (
+                        edge.invalidated_at is None or edge.invalidated_at > as_of_cut
+                    )
+                edge.is_current = valid_at_cutoff
                 sig = (edge.from_id, edge.relation_type, edge.to_id, edge.event_time, edge.invalidated_at)
                 if sig in seen_sig:
                     continue
@@ -810,14 +946,16 @@ class FilingGraphRetriever:
             has_changed_target = len({e.to_id for e in edges}) > 1
             f_ent = self._entities_by_id.get(fid)
             current_edges = [e for e in edges if e.is_current]
-            latest = current_edges[-1] if current_edges else edges[-1]
+            active = bool(current_edges)
+            latest = current_edges[-1] if active else None
             chains.append(
                 {
                     "from_id": fid,
                     "from_name": f_ent.name if f_ent else fid,
                     "relation_type": rtype,
-                    "current_to_id": latest.to_id,
-                    "current_to_name": latest.to_name,
+                    "current_to_id": latest.to_id if latest else None,
+                    "current_to_name": latest.to_name if latest else None,
+                    "active_at_cutoff": active,
                     "has_superseded": has_superseded,
                     "changed_target": has_changed_target,
                     "version_count": len(edges),
@@ -1365,6 +1503,27 @@ class FilingGraphRetriever:
             context = chunk_context + footer_prefix + "".join(graph_lines) if graph_lines else chunk_context
         else:
             context = chunk_context
+
+        # Annotate edge provenance vs the actually-packed excerpts and whether each edge was supplied to the model
+        final_uid_set = {c.chunk_uid for c in final_chunks}
+        supplied_obj_ids = {id(e) for e in supplied_graph_edges}
+        for e in (
+            list(selected_edges)
+            + list(superseded_edges)
+            + [edge for path in connecting_paths for edge in path]
+        ):
+            e.in_retrieved_sources = bool(set(e.source_uids) & final_uid_set)
+            e.supplied_to_model = id(e) in supplied_obj_ids
+
+        # Rank connecting paths: fully evidence-backed multi-hop paths first
+        def _path_rank(path: list[GraphPathEdge]) -> tuple[float, int, int]:
+            if not path:
+                return (0.0, 0, 0)
+            frac = sum(1 for e in path if e.in_retrieved_sources) / len(path)
+            fully_backed = 1 if frac == 1.0 and len(path) >= 2 else 0
+            return (frac, fully_backed, len(path))
+
+        connecting_paths.sort(key=_path_rank, reverse=True)
 
         # 8. Zero-LLM HydraDB graph connectivity / answerability verdict from walked subgraph + chunk backing
         ans_info: dict[str, Any]

@@ -40,7 +40,7 @@
 /* iris-opens: drop the hairline ring (its per-frame size/position writes count as layout shift);
    the cover mask alone opens the iris */
 .mo-io__stage > .mo-io__ring { display: none; }
-#prove-it { --h: 1; --mo-gap: 32px; }
+#prove-it { --mo-gap: 32px; }
 footer.closing { --h: 1; }
 #faq { --padt: 62px; --padb: 40px; }
 footer.closing { --padt: 150px; }
@@ -87,9 +87,15 @@ footer.closing { --padt: 150px; }
 .app.ui { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); margin-top: var(--s-7); background: var(--u-bg); border: 1px solid var(--u-border); border-radius: var(--u-r); box-shadow: var(--u-shadow); }
 .app > .app__pane { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
 .app > .app__pane + .app__pane { border-left: 1px solid var(--u-line); }
-.app > .app__pane > .ui-panel { width: 100%; max-width: none; height: 100%; border: 0; border-radius: 0; box-shadow: none; margin-left: -20px; }
+.app > .app__pane > .ui-panel { width: 100%; max-width: none; height: 100%; border: 0; border-radius: 0; box-shadow: none; }
+.app > .app__pane--list > .ui-panel { margin-left: -2px; width: calc(100% + 2px); padding-left: 2px; box-sizing: border-box; }
+.app > .app__pane--open { overflow: hidden auto; }
+.app > .app__pane--open::after { display: none; }
 .app > .app__pane::after { content: ""; position: absolute; inset: auto 0 0 0; height: 64px; background: linear-gradient(transparent, var(--u-bg)); pointer-events: none; }
 @media (min-width: 1024px) and (max-width: 1279px) { .app.ui { grid-template-columns: minmax(0, 4fr) minmax(0, 8fr); } }
+@media (max-width: 1279px) {
+  .app > .app__pane--open { overflow: hidden; }
+}
 @media (max-width: 1023px) {
   .app.ui { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .app > .app__pane--list { max-height: 252px; }
@@ -108,7 +114,8 @@ footer.closing { --padt: 150px; }
 }
 
 /* dossier pane internals */
-.dossier { padding: 16px var(--s-6) 14px; display: grid; gap: 10px; font-size: 14px; line-height: 1.55; color: var(--p-ink); }
+.dossier { padding: 16px var(--s-6) 28px; display: grid; gap: 10px; font-size: 14px; line-height: 1.55; color: var(--p-ink); min-width: 0; }
+.dossier > * { min-width: 0; }
 .dossier__q { font: 500 15px/1.4 var(--font-display); letter-spacing: var(--display-tracking); }
 .dossier__a { margin: 0; }
 .dossier__a .src-pill { display: inline-block; font: 500 10px/1 var(--font-mono); color: var(--p-accent); background: color-mix(in srgb, var(--p-accent) 9%, transparent); border-radius: 99px; padding: 2px 6px; margin: 0 1px; cursor: pointer; vertical-align: 2px; text-decoration: none; }
@@ -119,8 +126,8 @@ footer.closing { --padt: 150px; }
 .ui-win__sub { color: var(--p-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ui-win__who { color: var(--p-ink); }
 .dossier__paths { display: grid; gap: 6px; }
-.path-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font: 400 11px/1.35 var(--font-mono); }
-.path-row b { font-weight: 500; }
+.path-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font: 400 11px/1.35 var(--font-mono); min-width: 0; }
+.path-row b { font-weight: 500; overflow-wrap: anywhere; }
 .path-row .rel { color: var(--p-muted); }
 .path-row .chip { font: 500 9.5px/1 var(--font-text); padding: 3px 8px; border-radius: 99px; }
 .chip--cur { background: var(--p-accent); color: var(--p-accent-ink); }
@@ -133,6 +140,31 @@ footer.closing { --padt: 150px; }
 .excerpt { background: var(--p-surface); border-radius: 8px; padding: 8px 12px; font: 400 11.5px/1.55 var(--font-mono); color: var(--p-ink); }
 .excerpt summary { cursor: pointer; font: 500 11px/1 var(--font-mono); color: var(--p-accent); }
 .excerpt .excerpt__src { font: 500 10px/1.4 var(--font-mono); color: var(--p-muted); margin-bottom: 4px; }
+.excerpt .view-full { font: 500 10px/1 var(--font-mono); color: var(--p-accent); background: none; border: 0; cursor: pointer; padding: 0; margin-top: 6px; }
+.excerpt .view-full:hover { text-decoration: underline; }
+
+/* dossier toolbar, degraded banner, vector comparison, chunk modal */
+.dtools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.dtool { font: 500 11px/1 var(--font-text); padding: 6px 11px; border-radius: 99px; border: 1px solid var(--u-border); background: transparent; color: var(--p-ink); cursor: pointer; display: inline-flex; align-items: center; gap: 6px; min-height: 30px; }
+.dtool:hover { border-color: var(--p-accent); color: var(--p-accent); }
+.dtool input { accent-color: var(--p-accent); margin: 0; }
+.d-banner { font: 400 11.5px/1.5 var(--font-text); color: var(--p-muted); background: var(--p-surface); border: 1px solid var(--u-border); border-radius: 8px; padding: 8px 12px; display: none; }
+.d-banner.is-on { display: block; }
+.cmp { border: 1px solid var(--u-border); border-radius: 10px; padding: 10px 12px; display: none; gap: 6px; }
+.cmp.is-on { display: grid; }
+.cmp .cmp__h { font: 500 10px/1 var(--font-mono); letter-spacing: .06em; text-transform: uppercase; color: var(--p-muted); }
+.cmp p { margin: 0; font-size: 12.5px; line-height: 1.5; }
+.src-chip { font: 500 9.5px/1 var(--font-mono); padding: 3px 7px; border-radius: 99px; border: 1px solid var(--u-border); background: transparent; color: var(--p-muted); cursor: pointer; }
+.src-chip:hover { color: var(--p-accent); border-color: var(--p-accent); }
+.path-tag { font: 500 9px/1 var(--font-mono); text-transform: uppercase; letter-spacing: .05em; color: var(--p-muted); border: 1px solid var(--u-line); border-radius: 4px; padding: 2px 5px; }
+.chunk-modal { border: 1px solid var(--u-border); border-radius: 12px; padding: 0; width: min(680px, 92vw); max-height: 82vh; background: #fff; color: var(--p-ink); box-shadow: 0 24px 64px -20px rgb(0 0 0 / .35); }
+.chunk-modal::backdrop { background: rgb(11 12 14 / .4); }
+.chunk-modal__bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--u-line); font: 500 11px/1.3 var(--font-mono); }
+.chunk-modal__bar span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chunk-modal__bar button { border: 0; background: transparent; font-size: 16px; cursor: pointer; color: var(--p-muted); line-height: 1; padding: 4px 8px; border-radius: 6px; flex: none; }
+.chunk-modal__bar button:hover { color: var(--p-ink); background: var(--p-surface); }
+.chunk-modal__meta { padding: 8px 14px 0; margin: 0; font: 500 10px/1.4 var(--font-mono); color: var(--p-muted); }
+.chunk-modal__text { padding: 10px 14px 16px; font: 400 12px/1.6 var(--font-mono); white-space: pre-wrap; overflow: auto; max-height: 60vh; }
 
 /* left pane question list */
 .qform { display: grid; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--u-line); }
@@ -161,14 +193,14 @@ footer.closing { --padt: 150px; }
 .pair-tab { font: 400 11.5px/1 var(--font-text); padding: 7px 12px; display: inline-flex; align-items: center; min-height: 44px; border-radius: 99px; border: 1px solid rgb(238 240 243 / .2); background: transparent; color: var(--p-inv-ink); cursor: pointer; }
 .pair-tab.is-on { background: var(--p-inv-ink); color: var(--p-inv-bg); border-color: var(--p-inv-ink); }
 .pair-view { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-.pair-col { border: 1px solid rgb(238 240 243 / .14); border-radius: 10px; padding: 12px; font-size: 12.5px; line-height: 1.5; }
+.pair-col { border: 1px solid rgb(238 240 243 / .14); border-radius: 10px; padding: 10px 12px; font-size: 12.5px; line-height: 1.5; background: var(--p-inv-surface); }
 .pair-col .pair-col__h { font: 500 12px/1.3 var(--font-text); color: var(--p-inv-muted); margin: 0 0 8px; }
 .pair-col .v-chip { font: 500 9.5px/1 var(--font-text); padding: 3px 8px; border-radius: 99px; margin-left: 6px; }
 .v-chip--wrong { background: #7a1f1f; color: #f0c9c9; }
 .v-chip--partial { background: #4d4517; color: #e6dc9a; }
 .v-chip--correct { background: #14401f; color: #b9e6c9; }
-.pair-col p { margin: 0 0 8px; color: var(--p-inv-ink); }
-.pair-col .hops { font: 400 11px/1.5 var(--font-mono); color: var(--p-inv-ink); background: var(--p-inv-surface); border: 1px solid rgb(238 240 243 / .12); border-radius: 6px; padding: 6px 9px; word-break: break-all; }
+.pair-col p { margin: 0 0 6px; color: var(--p-inv-ink); }
+.pair-col .hops { font: 400 11px/1.5 var(--font-mono); color: var(--p-inv-ink); background: var(--p-inv-surface); border: 1px solid rgb(238 240 243 / .12); border-radius: 6px; padding: 5px 8px; word-break: break-all; margin-bottom: 0; max-height: 66px; overflow: hidden; }
 @media (min-width: 821px) and (max-width: 1279px) {
   .nav__actions .btn { display: none; }
 }
@@ -285,7 +317,7 @@ footer.closing { --padt: 150px; }
 <body>
 <!-- type: software
      deal: hero triptych, nav nav-mega, close close-type, footer footer-columns, rhythm space, buttons pill, mark ring, ground sage
-     moments: iris-opens on #prove-it
+     moments: iris-opens on #prove-it (blocks revealed ahead of the disc)
      palette cool-grey-cobalt (institutional, credit-desk), geist -->
 
 <header class="nav">
@@ -340,8 +372,8 @@ footer.closing { --padt: 150px; }
           </div>
           <div class="ly-piece card pc-path" style="left: 40%; top: 46%; width: 56%">
             <span class="pc-tag" style="color:#8e8f92">HydraDB path</span>
-            <div class="pc-e"><b>AMT</b> → <span class="pc-rel rel-pill">ISSUES_INSTRUMENT</span> → <b>2021 Credit Facility</b></div>
-            <div class="pc-e"><b>2021 Credit Facility</b> → <span class="pc-rel rel-pill">HAS_CAPACITY</span> → <b>$6.0B</b></div>
+            <div class="pc-e"><b>AMT</b> → <span class="pc-rel rel-pill">ISSUES_INSTRUMENT</span> → <b>AMT 2021 Multicurrency Credit Facility</b></div>
+            <div class="pc-e"><b>AMT 2021 Multicurrency Credit Facility</b> → <span class="pc-rel rel-pill">HAS_CAPACITY</span> → <b>$6.0B</b></div>
           </div>
           <div class="ly-piece card pc-src" style="left: 4%; top: 62%; width: 30%">
             <span class="pc-tag">Source</span>
@@ -416,16 +448,33 @@ footer.closing { --padt: 150px; }
           </div>
         </div>
         <div class="app__pane app__pane--open">
-          <div class="dossier" id="dossier-body">
+          <div class="dossier ui ui-dossier" id="dossier-body">
+            <div class="dtools">
+              <label class="dtool"><input type="checkbox" id="qvec">Compare Vector RAG</label>
+              <button class="dtool" type="button" id="tl-amt">AMT timeline</button>
+              <button class="dtool" type="button" id="tl-spg">SPG timeline</button>
+            </div>
+            <div class="d-banner" id="d-banner">Live answer generation temporarily unavailable — showing live HydraDB graph paths and SEC 10-K filing excerpts.</div>
             <p class="dossier__q" id="d-q">How has the maturity date and borrowing capacity of the 2021 Multicurrency Credit Facility evolved between 2022 and 2023?</p>
             <p class="dossier__a" id="d-answer">Between the FY2022 and FY2023 10-K filings, AMT amended the 2021 Multicurrency Credit Facility: on June 29, 2023 the maturity was extended and total revolving borrowing capacity stood at $6.0 billion <a class="src-pill" href="#src-1">1</a>. The prior-year terms remain in the graph as a superseded relation version <a class="src-pill" href="#src-2">2</a>, so an <code>as_of</code> read still returns the FY2022 position.</p>
+            <div class="cmp" id="d-vector">
+              <p class="cmp__h">Vector RAG comparison</p>
+              <p id="dv-answer"></p>
+              <p class="cmp__h">Vector sources</p>
+              <div class="dossier__paths" id="dv-sources"></div>
+            </div>
             <div>
-              <p class="dossier__lbl">HydraDB graph paths</p>
+              <p class="dossier__lbl">Model-supplied graph evidence</p>
+              <div class="dossier__paths" id="d-supplied">
+                <div class="path-row"><b>AMT</b> → <span class="rel rel-pill">ISSUES_INSTRUMENT</span> → <b>AMT 2021 Multicurrency Credit Facility</b><span class="rel">· FY2023</span><span class="chip chip--cur">CURRENT</span></div>
+                <div class="path-row"><b>AMT 2021 Multicurrency Credit Facility</b> → <span class="rel rel-pill">HAS_CAPACITY</span> → <b>$6.0 billion</b><span class="rel">· 2023-06-29</span><span class="chip chip--cur">CURRENT</span></div>
+              </div>
+            </div>
+            <div>
+              <p class="dossier__lbl">Walked HydraDB connecting paths</p>
               <div class="dossier__paths" id="d-paths">
-                <div class="path-row"><b>AMT</b> → <span class="rel rel-pill">DEPENDS_ON</span> → <b>2021 Multicurrency Credit Facility</b><span class="rel">· FY2023</span><span class="chip chip--cur">CURRENT</span></div>
-                <div class="path-row"><b>AMT</b> → <span class="rel rel-pill">MODIFIES</span> → <b>2021 Credit Facility</b><span class="rel">· 2023-06-29</span><span class="chip chip--cur">CURRENT</span></div>
-                <div class="path-row"><b>2021 Multicurrency Credit Facility</b> → <span class="rel rel-pill">HAS_CAPACITY</span> → <b>$6.0 billion</b><span class="rel">· FY2023</span><span class="chip chip--cur">CURRENT</span></div>
-                <div class="path-row"><b>2021 Multicurrency Credit Facility</b> → <span class="rel rel-pill">HAS_CAPACITY</span> → <b>prior capacity</b><span class="rel">· FY2022</span><span class="chip chip--sup">SUPERSEDED</span></div>
+                <div class="path-row"><span class="path-tag">Multi-hop</span> <b>AMT</b> → <span class="rel rel-pill">MODIFIES</span> → <b>AMT 2021 Multicurrency Credit Facility</b> <span class="rel">·</span> <b>AMT 2021 Multicurrency Credit Facility</b> → <span class="rel rel-pill">MATURES_ON</span> → <b>July 1, 2026</b></div>
+                <div class="path-row"><b>AMT 2021 Multicurrency Credit Facility</b> → <span class="rel rel-pill">HAS_CAPACITY</span> → <b>$6.0 billion commitments</b><span class="rel">· FY2022</span><span class="chip chip--sup">SUPERSEDED</span></div>
               </div>
             </div>
             <div>
@@ -439,11 +488,13 @@ footer.closing { --padt: 150px; }
               <summary>AMT_10k_2023.pdf · page_52 · chunk_1</summary>
               <p class="excerpt__src">American Tower Corporation · FY2023 10-K</p>
               <div>Amendments to Bank Facilities: On June 29, 2023, we amended our (i) $6.0 billion senior unsecured multicurrency revolving credit facility, as previously amended and restated on December 8, 2021 (the '2021 Multicurrency Credit Facility'), (ii) $4.0 billion senior unsecured revolving credit facility…</div>
+              <button class="view-full" type="button" data-chunk-uid="AMT_10k_2023.pdf::page_52::chunk_1">View full excerpt</button>
             </details>
             <details class="excerpt" id="src-2">
               <summary>AMT_10k_2022.pdf · page_49 · chunk_1</summary>
               <p class="excerpt__src">American Tower Corporation · FY2022 10-K</p>
               <div>Amendments to Bank Facilities: On February 10, 2021, we amended and restated the 2021 Multicurrency Credit Facility and the 2021 Credit Facility and amended the 2021 Term Loan. These amendments, among other things, extended the maturity dates by one year to June 28, 2024…</div>
+              <button class="view-full" type="button" data-chunk-uid="AMT_10k_2022.pdf::page_49::chunk_1">View full excerpt</button>
             </details>
           </div>
         </div>
@@ -451,11 +502,11 @@ footer.closing { --padt: 150px; }
     </div>
   </section>
 
-  <section class="section ground-inverse" id="prove-it" aria-labelledby="prove-h" style="--hm:2;--padt:64px;--padb:40px" data-moment="iris-opens" data-moment-opts='{"from":"base"}'>
+  <section class="section ground-inverse" id="prove-it" aria-labelledby="prove-h" style="--hm:2;--padt:48px;--padb:24px" data-moment="iris-opens" data-moment-opts='{"from":"base"}'>
     <div class="wrap">
       <div class="section-head">
         <h2 id="prove-h">Benchmark comparison: the official test split</h2>
-        <p>N=60 stratified official test split, GICS Real Estate, four arms; N=371 deterministic retrieval ablation below (41.8% vs 38.5% matched control, 95% CI +0.3% to +6.5%). QA DeepSeek-V4.1-Flash, judge z-ai/glm-5.3. Reproduce with <code>make eval</code>.</p>
+        <p>N=60 stratified official test split, GICS Real Estate, four arms; N=371 deterministic retrieval ablation below (155/371 = 41.8% vs 143/371 = 38.5% matched control, McNemar p = 0.0576). QA DeepSeek-V4.1-Flash, judge z-ai/glm-5.3. Reproduce with <code>make eval</code>.</p>
       </div>
       <div class="bt" role="table" aria-label="Arm comparison" id="bench-table">
         <div class="bt__head" role="row"><div role="columnheader">Metric</div><div role="columnheader">Dense Vector RAG</div><div role="columnheader">Hybrid BM25 + RAG</div><div role="columnheader">Matched No-Graph</div><div role="columnheader">FilingGraph (HydraDB)</div></div>
@@ -464,7 +515,7 @@ footer.closing { --padt: 150px; }
         <div class="bt__row" role="row"><div role="rowheader">All-hops recall</div><div class="num" role="cell" data-bench="vector_rag.all_hops_recall">11.7%</div><div class="num" role="cell" data-bench="hybrid_rag.all_hops_recall">16.7%</div><div class="num" role="cell" data-bench="matched_nograph.all_hops_recall">36.7%</div><div class="num num--accent" role="cell" data-bench="filinggraph.all_hops_recall">43.3%</div></div>
         <div class="bt__row" role="row"><div role="rowheader">cross_year strict</div><div class="num" role="cell" data-bench="vector_rag.cy_strict">10.0%</div><div class="num" role="cell" data-bench="hybrid_rag.cy_strict">10.0%</div><div class="num" role="cell" data-bench="matched_nograph.cy_strict">45.0%</div><div class="num num--accent" role="cell" data-bench="filinggraph.cy_strict">50.0%</div></div>
         <div class="bt__row" role="row"><div role="rowheader">cross_company strict</div><div class="num" role="cell" data-bench="vector_rag.cc_strict">5.0%</div><div class="num" role="cell" data-bench="hybrid_rag.cc_strict">25.0%</div><div class="num" role="cell" data-bench="matched_nograph.cc_strict">50.0%</div><div class="num num--accent" role="cell" data-bench="filinggraph.cc_strict">45.0%</div></div>
-        <div class="bt__row" role="row"><div role="rowheader">Mean cost / question</div><div class="num" role="cell" data-bench="vector_rag.mean_cost_usd">$0.00132</div><div class="num" role="cell" data-bench="hybrid_rag.mean_cost_usd">$0.00153</div><div class="num" role="cell" data-bench="matched_nograph.mean_cost_usd">$0.00132</div><div class="num num--accent" role="cell" data-bench="filinggraph.mean_cost_usd">$0.00119</div></div>
+        <div class="bt__row" role="row"><div role="rowheader">Mean cost / question</div><div class="num" role="cell" data-bench="vector_rag.mean_cost_usd">$0.00132</div><div class="num" role="cell" data-bench="hybrid_rag.mean_cost_usd">$0.00153</div><div class="num" role="cell" data-bench="matched_nograph.mean_cost_usd">$0.00132</div><div class="num num--accent" role="cell" data-bench="filinggraph.mean_cost_usd">$0.00118</div></div>
       </div>
       <div class="pair-switch" id="pair-switch">
         <p class="dossier__lbl" style="color:var(--p-inv-muted)">Paired questions: where dense retrieval drops a hop</p>
@@ -477,13 +528,13 @@ footer.closing { --padt: 150px; }
           <div class="pair-col" id="pair-vec">
             <div class="pair-col__h">Vector RAG answer <span class="v-chip v-chip--wrong" id="pv-verdict">wrong</span></div>
             <p id="pv-q">How does AMT's use of subsidiary equity interests as collateral for the $525.0 million Series 2015-2 Notes compare with SPG's strategy of monetizing equity interests through disposals, particularly in light of SPG's $18.8 million gain from such transactions?</p>
-            <p id="pv-a">The provided context does not contain the $525.0 million Series 2015-2 Notes figure, nor does it describe AMT pledging subsidiary equity interests as collateral for those notes. … The specific $18.8 million gain referenced in the question does not appear in the provided context, so that figure cannot be verified here.</p>
-            <p class="hops" id="pv-hops">gold: AMT_10k_2022.pdf::page_117::chunk_1 + SPG_10k_2022.pdf::page_63::chunk_1 · retrieved: 6 chunks, both gold filings missed</p>
+            <p id="pv-a">The provided context does not contain the $525.0 million Series 2015-2 Notes figure, nor does it describe AMT pledging subsidiary equity interests as collateral for those notes. …</p>
+            <p class="hops" id="pv-hops">gold: AMT_10k_2022.pdf::page_117::chunk_1 + SPG_10k_2022.pdf::page_63::chunk_1 · retrieved: 6 chunks, all FY2023/FY2024 — both gold filings missed</p>
           </div>
           <div class="pair-col" id="pair-fg">
             <div class="pair-col__h">FilingGraph answer <span class="v-chip v-chip--correct" id="pf-verdict">correct</span></div>
-            <p id="pf-q">AMT's Series 2015-2 Notes ($525.0 million) are secured by mortgages on the 2015 Secured Sites and a security interest in substantially all personal property of the GTP Entities — including GTP Acquisition Partners' equity interests in its subsidiaries. SPG instead monetizes equity interests through disposals and exchanges: in 2021 it recorded a $18.8 million gain on the sale of equity interests.</p>
-            <p class="hops" id="pf-hops">multi-hop path: Series 2015-2 Notes → <span class="rel-pill">SUBJECT_TO</span> → Financial Covenants ← <span class="rel-pill">SUBJECT_TO</span> ← SPG → <span class="rel-pill">REPORTS_METRIC</span> → Disposals and Deconsolidations</p>
+            <p id="pf-q">AMT's Series 2015-2 Notes ($525.0 million, issued May 2015 by wholly owned subsidiary GTP Acquisition Partners) are secured by mortgages on substantially all of the 2015 Secured Sites and their operating cash flows…</p>
+            <p class="hops" id="pf-hops">multi-hop path: Series 2015-2 Notes → <span class="rel-pill">SUBJECT_TO</span> → Financial Covenants ← <span class="rel-pill">SUBJECT_TO</span> ← SPG · 3 connecting paths</p>
           </div>
         </div>
       </div>
@@ -612,11 +663,16 @@ paired win       qualitative_3hop_cross_company_type1-00059
         <div class="span-3 footer__col"><h3>Method</h3><ul><li><a href="#buyers">Buyers</a></li><li><a href="#faq">Questions</a></li><li><a href="#top">Top</a></li></ul></div>
       </div>
       <div class="footer__legal">
-        <span>FilingGraph · Built on HydraDB and SelfGraph · Apache-2.0</span>
+        <span>FilingGraph · Built on HydraDB and SelfGraph · MIT</span>
       </div>
     </div>
   </div>
 </footer>
+<dialog class="chunk-modal" id="chunk-modal" aria-labelledby="cm-loc">
+  <div class="chunk-modal__bar"><span id="cm-loc">Filing chunk</span><button id="cm-close" type="button" aria-label="Close">&#x2715;</button></div>
+  <p class="chunk-modal__meta" id="cm-meta"></p>
+  <div class="chunk-modal__text" id="cm-text"></div>
+</dialog>
 <script type="module" src="assets/system.js"></script>
 <script type="module" src="assets/layout/layout.js"></script>
 <script type="module" src="assets/diagrams/mount.js"></script>

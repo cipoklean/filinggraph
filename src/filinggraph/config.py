@@ -45,6 +45,8 @@ class Settings:
     hydradb_database: str
     hydradb_namespace: str
 
+    llm_fallback_model: str = "qwen/qwen3.8-flash"
+    llm_reasoning_effort: str = "none"
     embed_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     max_context_chars: int = 30_000
     top_k_chunks: int = 6
@@ -57,11 +59,13 @@ def load_settings() -> Settings:
     token_file = ROOT_DIR / ".hydradb" / "auth-token"
     default_hydra_token = token_file.read_text(encoding="utf-8").strip() if token_file.is_file() else ""
 
-    llm_api_key = (
-        os.environ.get("LLM_API_KEY")
-        or local_env.get("LLM_API_KEY")
-        or hermes_env.get("HERMES_CUSTOM_API_TOKENLAB_AMD_COM_API_KEY", "")
-    )
+    llm_base_url = _get("LLM_BASE_URL", local_env, hermes_env, "https://api.twigpine.com/v1")
+    llm_api_key = os.environ.get("LLM_API_KEY") or local_env.get("LLM_API_KEY")
+    if not llm_api_key:
+        if "tokenlab.amd.com" in llm_base_url:
+            llm_api_key = hermes_env.get("HERMES_CUSTOM_API_TOKENLAB_AMD_COM_API_KEY", "")
+        else:
+            llm_api_key = hermes_env.get("TWIGPINE_API_KEY", "")
     judge_api_key = (
         os.environ.get("JUDGE_API_KEY")
         or local_env.get("JUDGE_API_KEY")
@@ -69,11 +73,13 @@ def load_settings() -> Settings:
     )
 
     return Settings(
-        llm_base_url=_get("LLM_BASE_URL", local_env, hermes_env, "https://api.tokenlab.amd.com/v1"),
+        llm_base_url=llm_base_url,
         llm_api_key=llm_api_key,
-        llm_model=_get("LLM_MODEL", local_env, hermes_env, "DeepSeek-V4.1-Flash"),
-        llm_price_in_per_m=float(_get("LLM_PRICE_IN_PER_M", local_env, hermes_env, "0.28")),
-        llm_price_out_per_m=float(_get("LLM_PRICE_OUT_PER_M", local_env, hermes_env, "0.42")),
+        llm_model=_get("LLM_MODEL", local_env, hermes_env, "deepseek/deepseek-v4.1-flash"),
+        llm_price_in_per_m=float(_get("LLM_PRICE_IN_PER_M", local_env, hermes_env, "0.0612")),
+        llm_price_out_per_m=float(_get("LLM_PRICE_OUT_PER_M", local_env, hermes_env, "0.6804")),
+        llm_fallback_model=_get("LLM_FALLBACK_MODEL", local_env, hermes_env, "qwen/qwen3.8-flash"),
+        llm_reasoning_effort=_get("LLM_REASONING_EFFORT", local_env, hermes_env, "none"),
         judge_base_url=_get("JUDGE_BASE_URL", local_env, hermes_env, "https://api.twigpine.com/v1"),
         judge_api_key=judge_api_key,
         judge_model=_get("JUDGE_MODEL", local_env, hermes_env, "z-ai/glm-5.3"),

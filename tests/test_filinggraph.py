@@ -463,9 +463,9 @@ def test_report_generates_md_and_png(tmp_path):
     assert "Strict Acc" in md and "vector_rag" in md and "cross_company" in md
     for line in md.splitlines():
         if line.startswith("| Arm | N |"):
-            assert line.count("|") - 1 == 15
+            assert line.count("|") - 1 == 16
         if line.startswith("|-") and set(line) <= set("|-| "):
-            assert line.count("|") - 1 in (6, 9, 15)
+            assert line.count("|") - 1 in (6, 9, 16)
     assert "p50-ish" not in md and "Mean Latency (s)" in md
     chart = tmp_path / "chart.png"
     render_chart(payload, chart)
@@ -513,6 +513,7 @@ def test_api_timeline_returns_changed_target_chains():
             )
 
     class FakeRetriever:
+        chunk_by_uid = {}
         _entities_by_id = {
             "company:amt": SimpleNamespace(id="company:amt", name="AMT", type="Company", aliases=[]),
             "financialinstrument:fac": SimpleNamespace(id="financialinstrument:fac", name="2021 Credit Facility", type="FinancialInstrument", aliases=[]),
@@ -521,7 +522,7 @@ def test_api_timeline_returns_changed_target_chains():
         async def load_catalog(self):
             return None
 
-        async def get_temporal_history(self, entity_ids, rel_types=None, as_of=None):
+        async def get_temporal_history(self, entity_ids, rel_types=None, as_of=None, issuer_ticker=None):
             return [
                 {
                     "from_id": "financialinstrument:fac",
@@ -780,7 +781,7 @@ def _timeline_stub_state():
         async def load_catalog(self):
             return None
 
-        async def get_temporal_history(self, entity_ids, rel_types=None, as_of=None):
+        async def get_temporal_history(self, entity_ids, rel_types=None, as_of=None, issuer_ticker=None):
             return []
 
     api.app.state.retriever = FakeRetriever()
@@ -862,7 +863,7 @@ def test_api_health_namespace_populated(monkeypatch):
             return self.rows
 
     api.app.state.cfg = SimpleNamespace(
-        hydradb_namespace="test_ns", llm_model="m", judge_model="j"
+        hydradb_namespace="test_ns", llm_model="m", llm_fallback_model="fb", judge_model="j"
     )
     api.app.state.retriever = SimpleNamespace(
         _catalog_loaded=True, _entities_by_id={}, _source_by_sv={}
@@ -884,3 +885,365 @@ def test_api_health_namespace_populated(monkeypatch):
     resp = asyncio.run(api.health())
     assert resp["status"] == "degraded"
     assert resp["hydradb_namespace_populated"] is False
+
+
+def _mock_llm(handler, **kwargs):
+    import httpx
+    from filinggraph.llm import OpenAICompatClient
+
+    kwargs.setdefault("base_url", "https://llm.test")
+    kwargs.setdefault("api_key", "k")
+    kwargs.setdefault("model", "primary/model")
+    kwargs.setdefault("price_in_per_m", 0.0)
+    kwargs.setdefault("price_out_per_m", 0.0)
+    client = OpenAICompatClient(**kwargs)
+    client._client = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="https://llm.test"
+    )
+    return client
+
+
+def _ok_response(model_seen):
+    import httpx
+
+    return httpx.Response(
+        200,
+        json={
+            "choices": [{"message": {"content": f"answer-from-{model_seen}"}}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2},
+        },
+    )
+
+
+def test_llm_403_fails_fast_and_uses_fallback_model():
+    import asyncio
+    import httpx
+
+    calls: list[str] = []
+
+    def handler(request):
+        calls.append(request.content and json.loads(request.content)["model"])
+        if calls[-1] == "primary/model":
+            return httpx.Response(403, json={"error": "access_expired"})
+        return _ok_response(calls[-1])
+
+    client = _mock_llm(handler, max_retries=10, fallback_model="fallback/model")
+    res = asyncio.run(client.complete(system="s", user="u"))
+    assert res.content == "answer-from-fallback/model"
+    assert res.attempts == 2
+    assert calls == ["primary/model", "fallback/model"]
+
+
+def test_llm_403_without_fallback_raises_after_single_attempt():
+    import asyncio
+    import httpx
+
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return httpx.Response(403, json={"error": "access_expired"})
+
+    client = _mock_llm(handler, max_retries=10)
+    with pytest.raises(RuntimeError) as exc:
+        asyncio.run(client.complete(system="s", user="u"))
+    assert len(calls) == 1
+    assert "1 attempts" in str(exc.value)
+
+
+def test_llm_empty_content_rejected():
+    import asyncio
+    import httpx
+
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": ""}}], "usage": {}},
+        )
+
+    client = _mock_llm(handler, max_retries=2)
+    with pytest.raises(RuntimeError) as exc:
+        asyncio.run(client.complete(system="s", user="u"))
+    assert len(calls) == 2
+    assert "empty content" in str(exc.value)
+
+
+def test_llm_reasoning_effort_in_payload():
+    import asyncio
+    import httpx
+
+    seen = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return _ok_response("m")
+
+    client = _mock_llm(handler, reasoning_effort="none")
+    asyncio.run(client.complete(system="s", user="u"))
+    assert seen[0]["reasoning"] == {"effort": "none"}
+
+
+def test_qualify_issuer_instruments():
+    from filinggraph.graph_store import qualify_issuer_instruments
+
+    facts = {
+        "entities": [
+            {"type": "FinancialInstrument", "name": "2021 Credit Facility"},
+            {"type": "FinancialInstrument", "name": "LIBOR"},
+            {"type": "FinancialInstrument", "name": "SOFR"},
+            {"type": "FinancialInstrument", "name": "AMT Senior Notes"},
+            {"type": "FinancialMetric", "name": "Revenue"},
+        ],
+        "relations": [
+            {"from_entity": "2021 Credit Facility", "type": "MATURES_ON", "to_entity": "January 31, 2026"},
+            {"from_entity": "LIBOR", "type": "IMPACTS", "to_entity": "AMT"},
+        ],
+    }
+    out = qualify_issuer_instruments(facts, "AMT")
+    names = [e["name"] for e in out["entities"]]
+    assert "AMT 2021 Credit Facility" in names
+    assert "LIBOR" in names and "SOFR" in names
+    assert "AMT Senior Notes" in names
+    assert "Revenue" in names
+    assert out["relations"][0]["from_entity"] == "AMT 2021 Credit Facility"
+    assert out["relations"][1]["from_entity"] == "LIBOR"
+
+
+def test_complete_chunk_uids_respects_budget():
+    from filinggraph.vector_rag import complete_chunk_uids
+
+    chunks = [
+        _chunk("AMT_10k_2023.pdf::p1::c1", "short text", "AMT", 2023),
+        _chunk("AMT_10k_2023.pdf::p2::c1", "short text", "AMT", 2023),
+    ]
+    all_uids = {c.chunk_uid for c in chunks}
+    assert complete_chunk_uids(chunks, 30_000) == all_uids
+    tiny = complete_chunk_uids(chunks, 10)
+    assert len(tiny) < len(all_uids)
+
+
+def test_pct_ratio_single_rounding():
+    from filinggraph.report import _pct_ratio
+
+    assert _pct_ratio(74, 371) == "19.9%"
+    assert _pct_ratio(155, 371) == "41.8%"
+    assert _pct_ratio(None, 371) == "n/a"
+
+
+def test_ingest_fail_closed_exit_code():
+    from filinggraph.ingest import _exit_code
+
+    assert _exit_code({"failed": 0}, allow_partial=False) == 0
+    assert _exit_code({"failed": 3}, allow_partial=False) == 1
+    assert _exit_code({"failed": 3}, allow_partial=True) == 0
+
+
+def _temporal_fake_graph(edges, evidence_rows):
+    from types import SimpleNamespace
+
+    class FakeEntitiesAPI:
+        async def list(self, limit=500, cursor=None):
+            return SimpleNamespace(
+                items=[
+                    SimpleNamespace(id="financialinstrument:fac", name="2021 Credit Facility", type="FinancialInstrument", aliases=[]),
+                    SimpleNamespace(id="termvalue:2026", name="January 31, 2026", type="TermValue", aliases=[]),
+                    SimpleNamespace(id="termvalue:2027", name="January 31, 2027", type="TermValue", aliases=[]),
+                ],
+                next_cursor=None,
+            )
+
+    class FakeStore:
+        async def match_nodes(self, ns, label, limit=1000, id_gt=None):
+            if id_gt is not None:
+                return []
+            return evidence_rows
+
+        async def match_edges(self, ns, *, from_label, to_label, from_in, type, current_only=False, limit=200):
+            if type != "MATURES_ON":
+                return []
+            return edges
+
+    return SimpleNamespace(namespace="test_ns", entities=FakeEntitiesAPI(), store=FakeStore())
+
+
+def _temporal_edges_and_evidence():
+    edges = [
+        {
+            "from_id": "financialinstrument:fac",
+            "to_id": "termvalue:2026",
+            "type": "MATURES_ON",
+            "props": {"id": "rel:1", "event_time": "2022-12-31", "invalidated_at": "2023-12-31", "invalidated_by": "rel:2"},
+        },
+        {
+            "from_id": "financialinstrument:fac",
+            "to_id": "termvalue:2027",
+            "type": "MATURES_ON",
+            "props": {"id": "rel:2", "event_time": "2023-12-31", "invalidated_at": None},
+        },
+    ]
+    evidence = [
+        {"id": "ev1", "target_id": "rel:1", "source_id": "AMT_10k_2022.pdf::p50::c1", "source_version": "sv1"},
+        {"id": "ev2", "target_id": "rel:2", "source_id": "AMT_10k_2023.pdf::p52::c1", "source_version": "sv2"},
+        {"id": "ev3", "target_id": "rel:2", "source_id": "AMT_10k_2024.pdf::p60::c1", "source_version": "sv3"},
+    ]
+    return edges, evidence
+
+
+def test_temporal_history_as_of_interval_and_uid_filtering():
+    import asyncio
+
+    chunks = [
+        _chunk("AMT_10k_2022.pdf::p50::c1", "Facility matures January 31, 2026", "AMT", 2022),
+        _chunk("AMT_10k_2023.pdf::p52::c1", "Facility extended to January 31, 2027", "AMT", 2023),
+        _chunk("AMT_10k_2024.pdf::p60::c1", "Facility re-mentioned in 2024 filing", "AMT", 2024),
+    ]
+    edges, evidence = _temporal_edges_and_evidence()
+    fake_graph = _temporal_fake_graph(edges, evidence)
+    embedder = LocalSentenceEmbedder("stub-model", encoder=StubEncoder())
+    ret = FilingGraphRetriever(fake_graph, chunks, embedder)
+
+    chains = asyncio.run(ret.get_temporal_history(["financialinstrument:fac"], as_of="2022-12-31"))
+    assert len(chains) == 1
+    ch = chains[0]
+    assert ch["active_at_cutoff"] is True
+    assert ch["current_to_name"] == "January 31, 2026"
+    assert ch["versions"][0].is_current is True
+    # Edge valid only from 2023-12-31 is invisible at the 2022 cutoff
+    assert ch["version_count"] == 1
+    # No FY2023/FY2024 source uids may leak into the 2022 cutoff
+    all_uids = [u for v in ch["versions"] for u in v.source_uids]
+    assert all("2022" in u for u in all_uids), all_uids
+
+    chains = asyncio.run(ret.get_temporal_history(["financialinstrument:fac"], as_of="2023-12-31"))
+    assert chains[0]["current_to_name"] == "January 31, 2027"
+    assert chains[0]["versions"][1].is_current is True
+    all_uids = [u for v in chains[0]["versions"] for u in v.source_uids]
+    assert not any("2024" in u for u in all_uids), all_uids
+
+
+def test_temporal_history_issuer_isolation():
+    import asyncio
+
+    chunks = [
+        _chunk("AMT_10k_2022.pdf::p50::c1", "AMT facility maturity", "AMT", 2022),
+        _chunk("SPG_10k_2022.pdf::p6::c1", "SPG facility maturity", "SPG", 2022),
+    ]
+    edges, _ = _temporal_edges_and_evidence()
+    # All evidence on these edges comes from SPG chunks only
+    evidence = [
+        {"id": "ev1", "target_id": "rel:1", "source_id": "SPG_10k_2022.pdf::p6::c1", "source_version": "sv1"},
+        {"id": "ev2", "target_id": "rel:2", "source_id": "SPG_10k_2022.pdf::p6::c1", "source_version": "sv2"},
+    ]
+    fake_graph = _temporal_fake_graph(edges, evidence)
+    embedder = LocalSentenceEmbedder("stub-model", encoder=StubEncoder())
+    ret = FilingGraphRetriever(fake_graph, chunks, embedder)
+
+    assert asyncio.run(
+        ret.get_temporal_history(["financialinstrument:fac"], issuer_ticker="AMT")
+    ) == []
+    chains = asyncio.run(
+        ret.get_temporal_history(["financialinstrument:fac"], issuer_ticker="SPG")
+    )
+    assert len(chains) == 1
+
+
+def test_api_query_returns_503_with_evidence_when_llm_fails():
+    import asyncio
+    from types import SimpleNamespace
+    from filinggraph import api
+
+    class FailingLLM:
+        async def answer_question(self, question, context):
+            raise RuntimeError("upstream 403 access_expired")
+
+    class FakeRetriever:
+        _catalog_loaded = True
+
+        async def retrieve(self, question, **kwargs):
+            return SimpleNamespace(
+                chunks=[_chunk("AMT_10k_2023.pdf::p52::c1", "facility extended", "AMT", 2023)],
+                chunk_scores=[0.9],
+                context="ctx",
+                graph_edges=[],
+                supplied_graph_edges=[],
+                connecting_paths=[[{"from_id": "a", "to_id": "b", "relation_type": "MATURES_ON"}]],
+                superseded_edges=[],
+                seed_entities=["company:amt"],
+                answerability={"verdict": "answerable"},
+                retrieved_uid_set=set(),
+                degraded=False,
+                graph_errors=[],
+                retrieval_s=0.01,
+            )
+
+        async def load_catalog(self):
+            return None
+
+    api.app.state.retriever = FakeRetriever()
+    api.app.state.qa_llm = FailingLLM()
+    api.app.state.cfg = SimpleNamespace(top_k_chunks=6, max_context_chars=30000)
+    api.app.state.chunks = []
+    api.app.state.query_cache = api.QueryResponseCache(max_entries=4, ttl_s=60)
+
+    resp = asyncio.run(
+        api.query(
+            api.QueryRequest(question="How did the facility change?", as_of=None),
+            SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"), headers={}),
+        )
+    )
+    assert resp.status_code == 503
+    body = json.loads(resp.body.decode())
+    assert body["degraded"] is True
+    assert "access_expired" in body["llm_error"]
+    assert body["connecting_paths"] == [[{"from_id": "a", "to_id": "b", "relation_type": "MATURES_ON"}]]
+    assert body["seed_entities"] == ["company:amt"]
+    assert body["sources"][0]["chunk_uid"] == "AMT_10k_2023.pdf::p52::c1"
+    assert body["answerability"]["verdict"] == "answerable"
+
+
+def test_load_catalog_concurrent_reload_never_shows_empty():
+    import asyncio
+    from types import SimpleNamespace
+
+    chunks = [_chunk("AMT_10k_2022.pdf::p50::c1", "facility text", "AMT", 2022)]
+
+    ent = SimpleNamespace(id="financialinstrument:fac", name="2021 Credit Facility", type="FinancialInstrument", aliases=[])
+
+    class FakeEntitiesAPI:
+        async def list(self, limit=500, cursor=None):
+            await asyncio.sleep(0.001)
+            return SimpleNamespace(items=[ent], next_cursor=None)
+
+    class FakeStore:
+        async def match_nodes(self, ns, label, limit=1000, id_gt=None):
+            await asyncio.sleep(0.001)
+            if id_gt is not None:
+                return []
+            return [{"id": "ev1", "target_id": "rel:1", "source_id": "AMT_10k_2022.pdf::p50::c1", "source_version": "sv1"}]
+
+    fake_graph = SimpleNamespace(namespace="test_ns", entities=FakeEntitiesAPI(), store=FakeStore())
+    embedder = LocalSentenceEmbedder("stub-model", encoder=StubEncoder())
+    ret = FilingGraphRetriever(fake_graph, chunks, embedder, catalog_ttl_s=0.0)
+
+    async def reader():
+        for _ in range(30):
+            if ret._catalog_loaded:
+                assert ret._entities_by_id, "entities_by_id observed empty after swap"
+                assert ret._evidence_by_target, "evidence_by_target observed empty after swap"
+                assert ret._alias_index, "alias_index observed empty after swap"
+            await asyncio.sleep(0)
+
+    async def reloader():
+        for _ in range(5):
+            await ret.load_catalog(force=True)
+            await asyncio.sleep(0)
+
+    async def runner():
+        await asyncio.gather(reloader(), reader(), reader(), reader())
+
+    asyncio.run(runner())
+    assert ret._catalog_loaded is True
+    assert "financialinstrument:fac" in ret._entities_by_id

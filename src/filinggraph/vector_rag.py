@@ -74,6 +74,35 @@ def pack_context_strict(
     return picked_chunks, picked_scores, "\n\n".join(parts)
 
 
+def complete_chunk_uids(
+    chunks: list[FilingChunk],
+    max_context_chars: int,
+    *,
+    header: str = "",
+) -> set[str]:
+    """UIDs of retrieved chunks whose full block fits inside the strict context budget.
+
+    Mirrors pack_context_strict: only blocks packed without the _TRUNC_MARKER suffix count.
+    """
+    picked: set[str] = set()
+    used = 0
+    have_parts = False
+    if header:
+        if len(header) > max_context_chars:
+            return picked
+        used = len(header)
+        have_parts = True
+    for rank, chunk in enumerate(chunks, start=1):
+        block = f"[{rank}] {chunk.formatted_text()}"
+        sep_len = 2 if have_parts else 0
+        if used + sep_len + len(block) > max_context_chars:
+            break
+        used += sep_len + len(block)
+        have_parts = True
+        picked.add(chunk.chunk_uid)
+    return picked
+
+
 def _format_packed_context(
     chunks: list[FilingChunk],
     scores: list[float],

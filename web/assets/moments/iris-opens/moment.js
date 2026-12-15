@@ -9,8 +9,8 @@
   never leaves the section, never touches its edges and never spills over a neighbour.
 
   No text is ever cut while it moves. Each block of the section (a heading, a paragraph, a list item,
-  a button, a picture, a UI window) stays invisible until the disc has taken in the whole of it, then
-  fades in whole over a short stretch of the disc's growth, so the circle's edge never slices a word.
+  a button, a picture, a UI window) fades in as the disc crosses it, from first touch to its last
+  corner, so words rise with the opening and the cover never shows a word half-hidden.
   The circle is done by the time the section's top is a fifth of the screen from the top of the page,
   so a tile framed at the section's top shows the whole section. Scrubbed to the scrollbar, no pin, and
   it closes again the other way when the visitor scrolls back up. Nothing in the section moves.
@@ -64,12 +64,16 @@ export default function (root, opts, lib) {
     const done = t >= 0.999;
     if (done !== open) { open = done; root.classList.toggle('is-open', done); if (done) bl.release(); }
     if (done) return;
-    // a block appears once the disc holds all four corners of it, and then fades in over the next stretch of growth
+    // before the disc opens the opaque cover hides everything anyway: the blocks stay on the page
+    if (rad < 0.5) { bl.release(); return; }
+    // a block fades in as the disc crosses it (a little ahead of the edge to the last corner), never sliced mid-move
     const soft = Math.max(48, R * 0.12);
+    const rev = rad * 1.4;
     bl.set(b => {
       const x0 = b.l - gx, x1 = b.r - gx, y0 = b.t - gy, y1 = b.b - gy;
       const d = Math.hypot(Math.max(Math.abs(x0 - cx), Math.abs(x1 - cx)), Math.max(Math.abs(y0 - cy), Math.abs(y1 - cy)));
-      return lib.ease.smooth(0, 1, (rad - d) / soft);
+      const dn = Math.hypot(Math.max(x0 - cx, cx - x1, 0), Math.max(y0 - cy, cy - y1, 0));
+      return lib.ease.smooth(0, 1, (rev - dn) / Math.max(d - dn, soft));
     });
   }, { mode: 'view' });
   return { destroy() { s.destroy(); if (ro) ro.disconnect(); bl.release(); stage.remove(); root.classList.remove('is-live', 'is-open', `mo-io--${from}`); } };

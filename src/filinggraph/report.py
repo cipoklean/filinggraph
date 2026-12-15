@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import statistics
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +16,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from .config import RESULTS_DIR
+from .corpus import FilingChunk, load_corpus
+from .vector_rag import complete_chunk_uids
 
 PALETTE = {
     "bg": "#eef0f3",
@@ -37,12 +41,84 @@ def _pct(x: float | None) -> str:
     return "n/a" if x is None else f"{x * 100:.1f}%"
 
 
+def _pct_ratio(hits: int | None, n: int | None) -> str:
+    """Exact hits/n percentage, computed before display rounding (no double rounding)."""
+    if hits is None or not n:
+        return "n/a"
+    return f"{hits / n * 100:.1f}%"
+
+
 def _ci(ci: list[float] | None) -> str:
     return "n/a" if not ci else f"[{_pct(ci[0])}, {_pct(ci[1])}]"
 
 
-def render_markdown(payload: dict[str, Any], ablation: dict[str, Any] | None = None) -> str:
+def _percentile(vals: list[float], p: float) -> float:
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    return s[min(len(s) - 1, max(0, int(math.ceil(p * len(s))) - 1))]
+
+
+def _exact_arm_stats(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Recompute unrounded per-arm cost/latency stats directly from raw run records."""
+    runs: dict[str, list[dict[str, Any]]] = payload.get("runs") or {}
+    out: dict[str, dict[str, Any]] = {}
+    for arm, recs in runs.items():
+        if not recs:
+            continue
+        costs = [float(r.get("cost_usd") or 0.0) for r in recs]
+        lats = [float(r.get("total_s") or 0.0) for r in recs]
+        rets = [float(r.get("retrieval_s") or 0.0) for r in recs]
+        by_topo: dict[str, dict[str, Any]] = {}
+        for topo in sorted({str(r.get("topology")) for r in recs}):
+            sub = [r for r in recs if r.get("topology") == topo]
+            by_topo[topo] = {
+                "mean_cost_usd": sum(float(r.get("cost_usd") or 0.0) for r in sub) / len(sub),
+                "mean_latency_s": sum(float(r.get("total_s") or 0.0) for r in sub) / len(sub),
+            }
+        out[arm] = {
+            "mean_cost_usd": sum(costs) / len(costs),
+            "p50_latency_s": _percentile(lats, 0.50),
+            "p95_latency_s": _percentile(lats, 0.95),
+            "median_retrieval_s": statistics.median(rets),
+            "by_topology": by_topo,
+        }
+    return out
+
+
+def _truncation_sensitivity(
+    payload: dict[str, Any],
+    corpus: list[FilingChunk],
+) -> dict[str, dict[str, Any]]:
+    """Complete-block-only all-hops recall per arm, recomputed from stored retrieved_uids."""
+    runs: dict[str, list[dict[str, Any]]] = payload.get("runs") or {}
+    if not runs:
+        return {}
+    chunk_by_uid = {c.chunk_uid: c for c in corpus}
+    max_ctx = int(payload.get("max_context_chars") or 0) or 30_000
+    out: dict[str, dict[str, Any]] = {}
+    for arm, recs in runs.items():
+        n = len(recs)
+        hits = 0
+        for r in recs:
+            gold = set(r.get("gold_chunk_uids") or [])
+            if not gold:
+                continue
+            ordered = [chunk_by_uid[u] for u in (r.get("retrieved_chunk_uids") or []) if u in chunk_by_uid]
+            complete_uids = complete_chunk_uids(ordered, max_ctx)
+            if gold <= complete_uids:
+                hits += 1
+        out[arm] = {"n": n, "complete_all_hops_hits": hits, "complete_all_hops_recall": hits / max(n, 1)}
+    return out
+
+
+def render_markdown(
+    payload: dict[str, Any],
+    ablation: dict[str, Any] | None = None,
+    corpus: list[FilingChunk] | None = None,
+) -> str:
     lines: list[str] = []
+    exact = _exact_arm_stats(payload)
     lines.append("# FilingGraph Benchmark Report")
     lines.append("")
     lines.append(
@@ -61,16 +137,28 @@ def render_markdown(payload: dict[str, Any], ablation: dict[str, Any] | None = N
     lines.append("")
     lines.append(
         "| Arm | N | Correct | Partial | Wrong | Unscored | Strict Acc | 95% CI | "
-        "Mean Score | 95% CI | All-Hops Recall | Hop Recall | Mean Cost $ | p50 (s) | p95 (s) |"
+        "Mean Score | 95% CI | All-Hops Recall | Hop Recall | Mean Cost $ | p50 (s) | p95 (s) | Med Retrieval (s) |"
     )
-    lines.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    lines.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for arm, s in summaries.items():
+        ex = exact.get(arm, {})
+        mean_cost = ex.get("mean_cost_usd", s.get("mean_cost_usd", 0))
+        p50 = ex.get("p50_latency_s", s.get("p50_latency_s", 0))
+        p95 = ex.get("p95_latency_s", s.get("p95_latency_s", 0))
+        med_ret = ex.get("median_retrieval_s")
         lines.append(
             f"| {arm} | {s.get('n')} | {s.get('correct')} | {s.get('partial')} | {s.get('wrong')} | "
             f"{s.get('unscored')} | {_pct(s.get('strict_accuracy'))} | {_ci(s.get('strict_accuracy_ci95'))} | "
             f"{_pct(s.get('mean_score'))} | {_ci(s.get('mean_score_ci95'))} | "
             f"{_pct(s.get('all_hops_recall'))} | {_pct(s.get('hop_recall'))} | "
-            f"{s.get('mean_cost_usd', 0):.5f} | {s.get('p50_latency_s', 0):.2f} | {s.get('p95_latency_s', 0):.2f} |"
+            f"{mean_cost:.5f} | {p50:.2f} | {p95:.2f} | {med_ret:.2f} |"
+            if med_ret is not None
+            else
+            f"| {arm} | {s.get('n')} | {s.get('correct')} | {s.get('partial')} | {s.get('wrong')} | "
+            f"{s.get('unscored')} | {_pct(s.get('strict_accuracy'))} | {_ci(s.get('strict_accuracy_ci95'))} | "
+            f"{_pct(s.get('mean_score'))} | {_ci(s.get('mean_score_ci95'))} | "
+            f"{_pct(s.get('all_hops_recall'))} | {_pct(s.get('hop_recall'))} | "
+            f"{mean_cost:.5f} | {p50:.2f} | {p95:.2f} | n/a |"
         )
     lines.append("")
 
@@ -79,11 +167,14 @@ def render_markdown(payload: dict[str, Any], ablation: dict[str, Any] | None = N
     lines.append("| Arm | Topology | n | Strict Acc | Mean Score | All-Hops Recall | Hop Recall | Mean Cost $ | Mean Latency (s) |")
     lines.append("|---|---|---|---|---|---|---|---|---|")
     for arm, s in summaries.items():
+        ex_topo = (exact.get(arm) or {}).get("by_topology") or {}
         for topo, ts in (s.get("by_topology") or {}).items():
+            tx = ex_topo.get(topo, {})
             lines.append(
                 f"| {arm} | {topo} | {ts.get('n')} | {_pct(ts.get('strict_accuracy'))} | "
                 f"{_pct(ts.get('mean_score'))} | {_pct(ts.get('all_hops_recall'))} | "
-                f"{_pct(ts.get('hop_recall'))} | {ts.get('mean_cost_usd', 0):.5f} | {ts.get('mean_latency_s', 0):.2f} |"
+                f"{_pct(ts.get('hop_recall'))} | {tx.get('mean_cost_usd', ts.get('mean_cost_usd', 0)):.5f} | "
+                f"{tx.get('mean_latency_s', ts.get('mean_latency_s', 0)):.2f} |"
             )
     lines.append("")
 
@@ -130,9 +221,12 @@ def render_markdown(payload: dict[str, Any], ablation: dict[str, Any] | None = N
             cy = bt.get("cross_year", {})
             id_ = bt.get("intra_doc", {})
             lines.append(
-                f"| `{arm}` | {s.get('n')} | {s.get('all_hops_hits')}/{s.get('n')} ({_pct(s.get('all_hops_recall'))}) | "
+                f"| `{arm}` | {s.get('n')} | {s.get('all_hops_hits')}/{s.get('n')} "
+                f"({_pct_ratio(s.get('all_hops_hits'), s.get('n'))}) | "
                 f"{_ci(s.get('all_hops_recall_ci95'))} | {_pct(s.get('hop_recall'))} | "
-                f"{_pct(cc.get('all_hops_recall'))} | {_pct(cy.get('all_hops_recall'))} | {_pct(id_.get('all_hops_recall'))} | "
+                f"{_pct_ratio(cc.get('all_hops_hits'), cc.get('n'))} | "
+                f"{_pct_ratio(cy.get('all_hops_hits'), cy.get('n'))} | "
+                f"{_pct_ratio(id_.get('all_hops_hits'), id_.get('n'))} | "
                 f"{s.get('max_context_chars_observed', 0)} |"
             )
         lines.append("")
@@ -141,9 +235,39 @@ def render_markdown(payload: dict[str, Any], ablation: dict[str, Any] | None = N
             for k, p in ab_paired.items():
                 lines.append(
                     f"- **{k}** (N={p.get('n')}): wins={p.get('wins')} losses={p.get('losses')} ties={p.get('ties')} | "
-                    f"all-hops diff = {_pct(p.get('all_hops_recall_diff'))} CI={p.get('all_hops_recall_diff_ci95')}"
+                    f"all-hops diff = {_pct(p.get('all_hops_recall_diff'))} CI={p.get('all_hops_recall_diff_ci95')} | "
+                    f"exact McNemar p={p.get('mcnemar_p', 'n/a')}"
                 )
             lines.append("")
+
+    trunc = _truncation_sensitivity(payload, corpus) if corpus else {}
+    abl_has_complete = bool(ablation) and any(
+        "complete_all_hops_hits" in s for s in (ablation.get("summaries") or {}).values()
+    )
+    if trunc or abl_has_complete:
+        lines.append("## Truncation Sensitivity (Complete-Block-Only All-Hops Recall)")
+        lines.append("")
+        lines.append(
+            "All-hops recall counting only gold chunks whose FULL text block fit inside the strict "
+            "max_context_chars budget (no `_TRUNC_MARKER` truncation):"
+        )
+        lines.append("")
+        lines.append("| Source | Arm | N | Complete-Block All-Hops |")
+        lines.append("|---|---|---|---|")
+        for arm, t in trunc.items():
+            lines.append(
+                f"| eval | `{arm}` | {t['n']} | {t['complete_all_hops_hits']}/{t['n']} "
+                f"({_pct_ratio(t['complete_all_hops_hits'], t['n'])}) |"
+            )
+        if abl_has_complete:
+            for arm, s in (ablation.get("summaries") or {}).items():
+                if "complete_all_hops_hits" not in s:
+                    continue
+                lines.append(
+                    f"| ablation-371 | `{arm}` | {s.get('n')} | {s.get('complete_all_hops_hits')}/{s.get('n')} "
+                    f"({_pct_ratio(s.get('complete_all_hops_hits'), s.get('n'))}) |"
+                )
+        lines.append("")
     return "\n".join(lines) + "\n"
 
 
@@ -213,9 +337,16 @@ def main() -> None:
     if args.ablation_path and Path(args.ablation_path).is_file():
         ablation = json.loads(Path(args.ablation_path).read_text(encoding="utf-8"))
 
+    corpus: list[FilingChunk] = []
+    if payload.get("runs"):
+        try:
+            corpus = load_corpus()
+        except Exception as exc:
+            print(f"warn: could not load corpus for truncation sensitivity: {exc}")
+
     md_path = Path(args.md_path)
     md_path.parent.mkdir(parents=True, exist_ok=True)
-    md_path.write_text(render_markdown(payload, ablation=ablation), encoding="utf-8")
+    md_path.write_text(render_markdown(payload, ablation=ablation, corpus=corpus or None), encoding="utf-8")
     print(f"wrote {md_path}")
 
     chart_path = Path(args.chart_path)

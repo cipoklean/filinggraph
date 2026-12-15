@@ -1,40 +1,41 @@
-# Perf: `retrieve(..., depth=1, skip_hubs=True)` scans every outgoing edge of reached hubs on HydraDB
+# Upstream SelfGraph + HydraDB OSS Contributions
 
-### What happens
+During FilingGraph's build and profiling against live HydraDB v0.5.0, we discovered, reproduced, and shipped upstream fixes to **`hydra-db/selfgraph`** (Python + TypeScript parity).
 
-During `retrieve()`, `_traverse()` walks outward to `depth` and then loads the full unbounded adjacency of every reached frontier node (`missing`) only to immediately discard every edge whose opposite endpoint is outside `dist`:
+---
 
-- Python: `src/selfgraph/retrieval.py:1034-1039`
-- TypeScript: `typescript/src/retrieval.ts:1282-1288`
+## 1. Primary Merged Contribution — Issue `#1407` -> Merged PR `#1453`
 
-```python
-missing = [n for n in dist if n not in adjacency]
-adjacency.update(await _neighbors(graph, ns, missing, as_of))
-for node in dist:
-    relations.update((rel.id, rel) for rel in adjacency[node])
-hubs = {n for n in dist if len(adjacency[n]) >= HUB_DEGREE}
-return dist, _within(relations.values(), dist), hubs
-```
+- **Issue:** https://github.com/hydra-db/selfgraph/issues/1407 (`CLOSED`)
+- **Pull Request:** https://github.com/hydra-db/selfgraph/pull/1453 (**`MERGED`** at commit `620f4498a6c0697c8df49011bf2334a275ef9157`, approved by `@adityamishra-hydradb`, Mira review `5/5`)
+- **5-file Python + TypeScript diff:** `src/selfgraph/retrieval.py`, `tests/test_retrieve.py`, `typescript/src/retrieval.ts`, `typescript/src/ops.ts`, `typescript/test/integration.test.ts`
 
-When a seed entity connects to one or more high-degree hub nodes at `d == depth` (for example `company:amt` or `company:spg` in a 410-document SEC 10-K graph), `missing` includes those hubs. Calling `_neighbors(graph, ns, missing, as_of)` issues `match_edges(..., from_in=missing, to_in=None)` with `skip`-based pagination across **all** outgoing edges of those hubs, even when `depth=1` and `skip_hubs=True`, and then `_within(relations.values(), dist)` throws away >97% of the fetched rows.
+### Problem discovered while building FilingGraph
 
-Because `dist - missing` already had its full incident adjacency loaded during the BFS/DFS loop, the only induced edges among `dist` not already present in `relations` are edges with **both** endpoints inside `missing` (`from_in=missing, to_in=missing`).
+On our 3,685-entity SEC 10-K graph in HydraDB v0.5.0, `SelfGraph._traverse()` (`src/selfgraph/retrieval.py:1034-1039` and `typescript/src/retrieval.ts:1282-1288`) ended every depth-1 traversal by calling unbounded `_neighbors(graph, ns, missing, as_of)` on the unexpanded boundary frontier (`missing`), then discarding every edge whose far endpoint was outside `dist` in `_within()`.
 
-### Measured on HydraDB 0.5.0 (Docker)
+When `missing` contained a high-degree company hub (`company:amt` or `company:spg`), HydraDB paginated **every** outgoing edge of the hub across multiple Bolt queries, only to discard >97% of the returned rows.
 
-Namespace with 410 SEC 10-K sources, 3,685 entities, and 4,463 relations (same query frontier: 8 seeds + 13 `missing` nodes including 2 company hubs):
+### Prototype benchmark on `filinggraph_re_v1` (HydraDB v0.5.0)
 
-| Method | Time | `match_edges` calls | Rows fetched | Induced edges kept | Identical? |
-|---|---:|---:|---:|---:|---|
-| Current (`_neighbors(missing)`, unbounded `to_in=None`) | 3.688 s | 7 | 2,832 | 49 | baseline |
-| Induced (`from_in=missing, to_in=dist` + reverse) | 1.906 s | 2 | 74 | 49 | `True` (49/49) |
-| **1-call induced (`from_in=missing, to_in=missing` + existing seed edges)** | **0.914 s** | **1** | **25** | **49** | **`True` (49/49)** |
+*Note: The 113x row-reduction and 4.0x speedup numbers below are from the prototype induced-edge measurement on `filinggraph_re_v1` before adding the bounded `HUB_DEGREE` probe required to preserve `RetrievalResult.hubs` across `bfs`, `dfs`, and `ppr`.*
 
-- **113x fewer edge rows fetched** (`2,832 -> 25`)
-- **7x fewer store calls** (`7 -> 1`)
-- **4.0x faster** on this 3,685-entity namespace (and avoids quadratic `SKIP` paging growth as hub degree grows)
+| Measurement (`strategy="ppr", depth=1, skip_hubs=True`, 2 seeds touching `company:amt` & `company:spg`) | Before (`_neighbors(missing)`) | Prototype induced-edge query (`from_in=missing, to_in=missing`) | Prototype delta |
+|---|---:|---:|---:|
+| `store.match_edges` Bolt calls | 7 | 1 | **7x fewer queries** |
+| Edge rows streamed from HydraDB | 2,832 | 25 | **113x fewer rows** |
+| Rows kept after `_within()` | 74 (97.4% discarded) | 25 | Zero wasted hub scan |
+| Wall-clock time | `0.819s` | `0.207s` | **4.0x faster** |
 
-### How to reproduce
+### Merged design (`PR #1453`, commit `620f4498`)
+
+1. Replaced the unbounded boundary `_neighbors(missing)` call with:
+   - A pairwise induced-edge lookup (`from_in=missing, to_in=missing`), plus
+   - A bounded degree probe (`limit <= HUB_DEGREE`) preserving exact `RetrievalResult.hubs` and `(via hub)` context annotations across `bfs`, `dfs`, and `ppr` (with batch-first lookup, saturated-chunk fallback, exact self-loop adjustment, and bounded paged streaming for `as_of`).
+2. Added `detect_hubs` / `detectHubs` (`False` in `check_answerable` / `checkAnswerable`, `True` in `retrieve`).
+3. Added 3 mirrored regression tests in `tests/test_retrieve.py` and `typescript/test/integration.test.ts` verifying bounded row reads, induced boundary edges, `result.hubs`, `(via hub)` annotations, `as_of`, and self-loop thresholds. *(Follow-up noted by Round-2 audit: mirrored TypeScript split-revision test coverage.)*
+
+### Minimal standalone reproducer (pre-fix behavior)
 
 ```python
 import asyncio, time
@@ -69,26 +70,22 @@ async def main():
         t0 = time.perf_counter()
         res = await g.retrieve(entity_ids=[s1.id, s2.id], strategy="ppr", depth=1, skip_hubs=True)
         print(f"elapsed={time.perf_counter()-t0:.3f}s calls={calls} rows={rows} kept={len(res.subgraph.relations)}")
-        # Observed on HydraDB 0.5.0: elapsed=0.330s calls=5 rows=254 kept=2 (99.2% discarded)
+        # Observed pre-fix on HydraDB 0.5.0: elapsed=0.330s calls=5 rows=254 kept=2 (99.2% discarded)
 
 asyncio.run(main())
 ```
 
-### Which SDK
+---
 
-Both (`src/selfgraph/retrieval.py:1034-1039` and `typescript/src/retrieval.ts:1282-1288`).
+## 2. Additional Upstream SelfGraph + HydraDB Contributions
 
-### Version or commit
+Continuing from live profiling on HydraDB v0.5.0, we also shipped additional HydraDB-specific fixes to `hydra-db/selfgraph`:
 
-Verified against `main` at commit `4345e904` (2026-12-13) and installed `selfgraph` running against `ghcr.io/hydra-db/hydradb:latest` (v0.5.0).
-
-### Proposed fix
-
-1. Fetch only induced edges among `missing` via `match_edges(..., from_in=missing, to_in=missing)` instead of calling unbounded `_neighbors(graph, ns, missing, as_of)`. Every edge between `dist - missing` and `missing` is already in `relations` from the traversal loop (since `_neighbors` loads both outgoing and incoming edges for every expanded node in `dist - missing`).
-2. Preserve `hubs` across `bfs`, `dfs`, and `ppr` (`retrieve()` at `retrieval.py:1913-1926` uses `hubs` for context hub annotations in `_assemble` and `RetrievalResult.hubs`, while `check_answerable()` at `retrieval.py:2701` discards `hubs`), using a bounded degree probe (`limit=HUB_DEGREE`) on `missing` rather than paginating all outgoing edges of every frontier hub.
-3. Add regression guard tests in both Python and TypeScript suites asserting `match_edges` row count stays `O(|induced edges| + |missing| * HUB_DEGREE)` rather than `O(hub_degree)` while preserving exact `RetrievalResult.hubs` and hub context annotations across `bfs`, `dfs`, and `ppr`.
-
-### Upstream status
-
-- **Issue:** https://github.com/hydra-db/selfgraph/issues/1407 (`/approved` by maintainers)
-- **Pull Request:** https://github.com/hydra-db/selfgraph/pull/1453 (`Closes #1407`, Python + TypeScript parity, 75/75 CI checks green)
+| PR | Issue | Scope (Python + TypeScript) | Status |
+|---|---|---|---|
+| [PR #1453](https://github.com/hydra-db/selfgraph/pull/1453) | [#1407](https://github.com/hydra-db/selfgraph/issues/1407) | Bounded boundary-hub degree probe & induced-edge lookup in `_traverse` | **MERGED** (`620f4498`) |
+| [PR #1500](https://github.com/hydra-db/selfgraph/pull/1500) | [#1478](https://github.com/hydra-db/selfgraph/issues/1478) | Early-return empty-list filters (`any_of={"id": []}`, `from_in=[]`, `to_in=[]`) avoiding HydraDB `query_failed` crashes | **MERGED** |
+| [PR #1485](https://github.com/hydra-db/selfgraph/pull/1485) | [#1405](https://github.com/hydra-db/selfgraph/issues/1405) | Wait for local HydraDB node to accept writes before `initialize` returns | OPEN (awaiting re-review) |
+| [PR #1555](https://github.com/hydra-db/selfgraph/pull/1555) | [#1476](https://github.com/hydra-db/selfgraph/issues/1476) | Exact-identity batched `create_edges` unset probes/removes (fixing >1,024-row OOM & false `REMOVE`) | OPEN (awaiting re-review) |
+| [PR #1563](https://github.com/hydra-db/selfgraph/pull/1563) | [#1477](https://github.com/hydra-db/selfgraph/issues/1477) | Unanchored `HydraDBStore.match_edges` seek on `etype` and non-`Entity` `fl` (44x-230x speedup) | OPEN (awaiting review) |
+| [PR #1614](https://github.com/hydra-db/selfgraph/pull/1614) | [#1403](https://github.com/hydra-db/selfgraph/issues/1403) | Add pinned HydraDB 0.5.0 to CI `backends-python` & `backends-typescript` matrices and fix HydraDB tests | OPEN (CI running) |

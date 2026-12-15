@@ -74,6 +74,8 @@ class OpenAICompatClient:
         timeout_s: float = 90.0,
         max_retries: int = 10,
         max_concurrency: int = 3,
+        fallback_model: str = "",
+        reasoning_effort: str = "",
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
@@ -81,6 +83,8 @@ class OpenAICompatClient:
         self.price_in_per_m = price_in_per_m
         self.price_out_per_m = price_out_per_m
         self.max_retries = max_retries
+        self.fallback_model = fallback_model
+        self.reasoning_effort = reasoning_effort
         self._sem = asyncio.Semaphore(max(1, max_concurrency))
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
@@ -130,6 +134,8 @@ class OpenAICompatClient:
             payload["response_format"] = {"type": "json_object"}
         if extra_params:
             payload.update(extra_params)
+        if self.reasoning_effort and "reasoning" not in payload:
+            payload["reasoning"] = {"effort": self.reasoning_effort}
 
         t_wall_start = time.perf_counter()
         last_err: Exception | None = None
@@ -148,6 +154,8 @@ class OpenAICompatClient:
                 latency_s = time.perf_counter() - t_wall_start
                 msg = data["choices"][0]["message"]
                 content = (msg.get("content") or "").strip()
+                if not content:
+                    raise RuntimeError(f"LLM returned empty content (HTTP {resp.status_code})")
                 usage = data.get("usage") or {}
                 pt = int(usage.get("prompt_tokens") or 0)
                 ct = int(usage.get("completion_tokens") or 0)
@@ -162,12 +170,51 @@ class OpenAICompatClient:
                     attempts=attempt + 1,
                     raw_usage=dict(usage) if isinstance(usage, dict) else {},
                 )
+            except httpx.HTTPStatusError as exc:
+                last_err = exc
+                status = exc.response.status_code if exc.response is not None else 0
+                if 400 <= status < 500 and status not in (408, 409, 429):
+                    break
+                if attempt + 1 < self.max_retries:
+                    delay = min(1.5 * (1.7**attempt), 15.0) + random.uniform(0.1, 0.9)
+                    await asyncio.sleep(delay)
             except Exception as exc:
                 last_err = exc
                 if attempt + 1 < self.max_retries:
                     delay = min(1.5 * (1.7**attempt), 15.0) + random.uniform(0.1, 0.9)
                     await asyncio.sleep(delay)
-        raise RuntimeError(f"LLM call failed after {self.max_retries} attempts: {last_err}") from last_err
+        attempts_made = attempt + 1
+        primary_err = RuntimeError(f"LLM call failed after {attempts_made} attempts: {last_err}")
+        if self.fallback_model and self.fallback_model != self.model:
+            fb_payload = dict(payload)
+            fb_payload["model"] = self.fallback_model
+            try:
+                async with self._sem:
+                    resp = await self._client.post("/chat/completions", json=fb_payload)
+                resp.raise_for_status()
+                data = resp.json()
+                latency_s = time.perf_counter() - t_wall_start
+                msg = data["choices"][0]["message"]
+                content = (msg.get("content") or "").strip()
+                if not content:
+                    raise RuntimeError(f"Fallback LLM returned empty content (HTTP {resp.status_code})")
+                usage = data.get("usage") or {}
+                pt = int(usage.get("prompt_tokens") or 0)
+                ct = int(usage.get("completion_tokens") or 0)
+                cost, cost_source = self._compute_cost(usage, pt, ct)
+                return LLMCallResult(
+                    content=content,
+                    prompt_tokens=pt,
+                    completion_tokens=ct,
+                    cost_usd=cost,
+                    latency_s=latency_s,
+                    cost_source=cost_source,
+                    attempts=attempts_made + 1,
+                    raw_usage=dict(usage) if isinstance(usage, dict) else {},
+                )
+            except Exception as fb_exc:
+                raise RuntimeError(f"{primary_err}; fallback model {self.fallback_model} also failed: {fb_exc}") from fb_exc
+        raise primary_err from last_err
 
     async def answer_question(self, question: str, context: str) -> LLMCallResult:
         user_msg = f"Context:\n{context}\n\nQuestion:\n{question}\n\nAnswer:"
@@ -222,14 +269,17 @@ class OpenAICompatClient:
         return verdict, reason, res
 
 
-def build_qa_client(settings: Settings) -> OpenAICompatClient:
+def build_qa_client(settings: Settings, *, max_retries: int = 4) -> OpenAICompatClient:
     return OpenAICompatClient(
         base_url=settings.llm_base_url,
         api_key=settings.llm_api_key,
         model=settings.llm_model,
         price_in_per_m=settings.llm_price_in_per_m,
         price_out_per_m=settings.llm_price_out_per_m,
+        max_retries=max_retries,
         max_concurrency=3,
+        fallback_model=settings.llm_fallback_model,
+        reasoning_effort=settings.llm_reasoning_effort,
     )
 
 
